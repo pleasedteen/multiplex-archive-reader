@@ -208,6 +208,154 @@ export class FrameDecoder {
 }
 
 /* ------------------------------------------------------------------ */
+/* Streaming frame decoder (large / partially withheld frames)          */
+/* ------------------------------------------------------------------ */
+
+export interface DataFrameSink {
+  /**
+   * Called once the 4-byte DATA payload streamId has been assembled
+   * (it may straddle arbitrary feed boundaries). Throw ProtocolError to
+   * tear the connection down for an unknown stream id.
+   */
+  onDataStart(streamId: number): void;
+  /**
+   * Successive slices of the record body (everything after the 4-byte
+   * streamId), delivered in order with arbitrary boundaries. The buffer
+   * is only valid for the duration of the call — implementations must
+   * consume (copy/write/hash) it synchronously and must not retain it.
+   */
+  onDataBody(chunk: Buffer): void;
+  /** Called exactly once after the final payload byte of the DATA frame. */
+  onDataEnd(): void;
+}
+
+export interface ControlFrameSink {
+  /** Complete HELLO/BEGIN/END/ABORT frame with its full payload. */
+  onControlFrame(frame: DecodedFrame): void;
+}
+
+/**
+ * State-machine frame decoder that never buffers a whole frame.
+ *
+ * Unlike {@link FrameDecoder} (which accumulates the entire head frame and
+ * emits it only once complete), this decoder streams DATA payload fragments
+ * to {@link DataFrameSink} as soon as they arrive. That matters when a
+ * controller withholds the short tail of a frame close to MAX_FRAME_LEN:
+ * the already-received prefix still contains the entry header (and hence a
+ * possible unknown marker), and the receiver can fail the record by
+ * device/record before the tail is supplemented — while keeping per-connection
+ * memory O(1) instead of retaining up to 4 MiB per parked connection.
+ *
+ * Control frames are small and are accumulated/emitted whole exactly as
+ * before. Feed boundaries (and even multiple frames per feed) are irrelevant.
+ * A declared frame length outside the allowed range throws ProtocolError;
+ * the byte stream can no longer be framed and the connection is torn down.
+ */
+export class StreamingFrameDecoder {
+  private readonly header = Buffer.alloc(5); // u32BE frameLen | u8 type
+  private headerGot = 0;
+  private frameLen = 0;
+  private type = 0;
+  private payloadRemaining = 0;
+
+  // Control-frame payload accumulation (control payloads are tiny).
+  private ctrlParts: Buffer[] | null = null;
+  private ctrlLen = 0;
+
+  // DATA frame streamId assembly (first 4 payload bytes).
+  private readonly idBuf = Buffer.alloc(4);
+  private idGot = 0;
+  private dataStarted = false;
+
+  constructor(
+    private readonly dataSink: DataFrameSink,
+    private readonly ctrlSink: ControlFrameSink,
+  ) {}
+
+  feed(chunk: Buffer): void {
+    let off = 0;
+    while (off < chunk.length) {
+      if (this.headerGot < 5) {
+        const take = Math.min(5 - this.headerGot, chunk.length - off);
+        chunk.copy(this.header, this.headerGot, off, off + take);
+        this.headerGot += take;
+        off += take;
+        if (this.headerGot < 5) return; // wait for the rest of the header
+
+        this.frameLen = this.header.readUInt32BE(0);
+        if (this.frameLen < 1 || this.frameLen > MAX_FRAME_LEN) {
+          throw new ProtocolError(`illegal frame length ${this.frameLen}`);
+        }
+        this.type = this.header.readUInt8(4);
+        this.payloadRemaining = this.frameLen - 1; // frameLen counts type byte
+
+        if (this.type === FrameType.Data) {
+          if (this.payloadRemaining < 4) {
+            throw new ProtocolError(`truncated DATA payload: need 4 streamId bytes, have ${this.payloadRemaining}`);
+          }
+          this.idBuf.fill(0);
+          this.idGot = 0;
+          this.dataStarted = false;
+        } else {
+          this.ctrlParts = [];
+          this.ctrlLen = 0;
+        }
+
+        if (this.payloadRemaining === 0) this.finishFrame();
+        continue;
+      }
+
+      const n = Math.min(this.payloadRemaining, chunk.length - off);
+      const frag = chunk.subarray(off, off + n);
+      off += n;
+      this.payloadRemaining -= n;
+
+      if (this.type === FrameType.Data) {
+        this.deliverDataFragment(frag);
+      } else if (this.ctrlParts) {
+        // subarray shares the incoming chunk; control payloads complete fast.
+        this.ctrlParts.push(frag);
+        this.ctrlLen += frag.length;
+      }
+
+      if (this.payloadRemaining === 0) this.finishFrame();
+    }
+  }
+
+  private deliverDataFragment(frag: Buffer): void {
+    let p = 0;
+    if (!this.dataStarted) {
+      const need = 4 - this.idGot;
+      const take = Math.min(need, frag.length);
+      frag.copy(this.idBuf, this.idGot, p, p + take);
+      this.idGot += take;
+      p += take;
+      if (this.idGot < 4) return; // whole fragment went into the streamId
+      this.dataStarted = true;
+      this.dataSink.onDataStart(this.idBuf.readUInt32BE(0));
+    }
+    if (p < frag.length) {
+      this.dataSink.onDataBody(frag.subarray(p));
+    }
+  }
+
+  private finishFrame(): void {
+    if (this.type === FrameType.Data) {
+      this.dataSink.onDataEnd();
+    } else if (this.ctrlParts) {
+      const payload = Buffer.concat(this.ctrlParts, this.ctrlLen);
+      this.ctrlSink.onControlFrame({ type: this.type, payload });
+    }
+    this.headerGot = 0;
+    this.frameLen = 0;
+    this.payloadRemaining = 0;
+    this.ctrlParts = null;
+    this.ctrlLen = 0;
+    this.dataStarted = false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Payload parsing (server side)                                       */
 /* ------------------------------------------------------------------ */
 

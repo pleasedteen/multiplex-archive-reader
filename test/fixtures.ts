@@ -26,7 +26,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 
-import { EntryMarker } from '../src/protocol';
+import { EntryMarker, MAX_FRAME_LEN } from '../src/protocol';
 
 export type FixtureKind =
   | 'big'
@@ -35,7 +35,38 @@ export type FixtureKind =
   | 'fault-overrun'
   | 'truncatable'
   | 'slow-partial'
-  | 'disconnect-half';
+  | 'disconnect-half'
+  | 'tail-bad-block'
+  | 'tail-good-block'
+  | 'tail-next'
+  | 'tail-sibling';
+
+const MiB = 1024 * 1024;
+
+/* ------------------------------------------------------------------ */
+/* 64-connection withheld-tail load scenario geometry                   */
+/* ------------------------------------------------------------------ */
+
+/** Number of simultaneous upload connections in the E retest. */
+export const TAIL64_CONNECTIONS = 64;
+/** Cohort that gets the withheld tail supplemented and continues. */
+export const TAIL64_FILL_COUNT = 32;
+/** Cohort disconnected mid-block while waiting. */
+export const TAIL64_DROP_COUNT = TAIL64_CONNECTIONS - TAIL64_FILL_COUNT;
+/** Every connection must have emitted at least this many wire bytes. */
+export const TAIL64_MIN_WIRE_BYTES = 3.5 * MiB;
+/** Short tail withheld from the near-4 MiB transport block (frame bytes). */
+export const TAIL64_WITHHELD_TAIL = 512;
+/** frameLen of the giant block: the 4 MiB protocol cap minus a small margin. */
+export const TAIL64_FRAME_LEN = MAX_FRAME_LEN - 256;
+/** Record-body bytes carried by the giant DATA frame (frameLen - type - streamId). */
+export const TAIL64_GIANT_BODY = TAIL64_FRAME_LEN - 1 - 4;
+/**
+ * Leading body region sent as a handful of COMPLETE DATA frames before the
+ * giant parked block. The receiver's progress counter must account exactly
+ * these bytes (complete blocks only), never the incomplete giant prefix.
+ */
+export const TAIL64_PREFIX_BYTES = 2 * MiB;
 
 export interface FixtureEntry {
   deviceId: string;
@@ -56,8 +87,6 @@ export interface FixtureManifest {
   targetBigBytes: number;
   fixtures: FixtureEntry[];
 }
-
-const MiB = 1024 * 1024;
 
 /** Deterministic PRNG so fixtures are reproducible byte-for-byte. */
 function mulberry32(seed: number): () => number {
@@ -229,6 +258,76 @@ function buildOverrunFixture(absPath: string): { size: number; sha256: string } 
   return bf.finish();
 }
 
+/**
+ * Build the composite source body for one E-scenario parked connection.
+ *
+ * Layout (exact):
+ *   [RecordHeader entry][DiagBlob entry ending at TAIL64_PREFIX_BYTES]
+ *   [giant region, exactly TAIL64_GIANT_BODY bytes]
+ *       first 6 bytes = the giant block's entry header
+ *       bad=true  -> marker 0xBEEF (unknown-marker) at the very start of the
+ *                    not-yet-complete near-4 MiB transport block;
+ *       bad=false -> known DiagBlob header whose payload ends exactly at EOF.
+ *
+ * The E uploader sends the prefix region as complete DATA frames, then one
+ * giant DATA frame carrying the giant region but withholds its short final
+ * tail. The unknown-marker header is therefore already inside the received
+ * prefix while the block is incomplete.
+ */
+function buildTailBlockSource(
+  absPath: string,
+  opts: { bad: boolean; seed: number },
+): { size: number; sha256: string } {
+  const bf = new BodyFile(absPath);
+
+  const headerPayload = Buffer.from(
+    JSON.stringify({
+      format: 'drec-body-v1',
+      kind: opts.bad ? 'tail64-bad-block' : 'tail64-good-block',
+      seed: opts.seed,
+      createdAt: '2026-12-09T00:00:00Z',
+    }),
+    'utf8',
+  );
+  bf.entry(EntryMarker.RecordHeader, headerPayload);
+  const headerEntryLen = 6 + headerPayload.length;
+
+  // Prefix DiagBlob entry whose header+payload lands exactly on PREFIX_BYTES.
+  const prefixBlobPayload = TAIL64_PREFIX_BYTES - headerEntryLen - 6;
+  if (prefixBlobPayload < 0) throw new Error('tail prefix too small for header entry');
+  writeBlobEntry(bf, prefixBlobPayload, makePattern(opts.seed));
+  if (bf.pos !== TAIL64_PREFIX_BYTES) {
+    throw new Error(`tail prefix layout mismatch: pos=${bf.pos} expected=${TAIL64_PREFIX_BYTES}`);
+  }
+
+  // Giant region begins with the entry header the server must inspect early.
+  const giantHeader = Buffer.alloc(6);
+  const giantPayloadLen = TAIL64_GIANT_BODY - 6;
+  if (opts.bad) {
+    giantHeader.writeUInt16BE(0xbEEF, 0); // unrecognized marker
+    giantHeader.writeUInt32BE(giantPayloadLen >>> 0, 2);
+  } else {
+    giantHeader.writeUInt16BE(EntryMarker.DiagBlob, 0);
+    giantHeader.writeUInt32BE(giantPayloadLen >>> 0, 2);
+  }
+  bf.write(giantHeader);
+
+  const fillPattern = makePattern(opts.seed + 0x51);
+  let off = 0;
+  while (off < giantPayloadLen) {
+    const n = Math.min(fillPattern.length, giantPayloadLen - off);
+    bf.write(fillPattern.subarray(0, n));
+    off += n;
+  }
+
+  const result = bf.finish();
+  const expectedSize = TAIL64_PREFIX_BYTES + TAIL64_GIANT_BODY;
+  if (result.size !== expectedSize) {
+    throw new Error(`tail block size mismatch for ${absPath}: ${result.size} != ${expectedSize}`);
+  }
+  return result;
+}
+
 export function generateFixtures(fixtureDir: string): FixtureManifest {
   fs.rmSync(fixtureDir, { recursive: true, force: true });
   fs.mkdirSync(fixtureDir, { recursive: true });
@@ -333,6 +432,68 @@ export function generateFixtures(fixtureDir: string): FixtureManifest {
     sha256: half.sha256,
     kind: 'disconnect-half',
     sendLimit: 300 * 1024,
+  });
+
+  // E scenario: 64-connection withheld near-4 MiB tail-block load. The two
+  // block sources are shared templates; the retest assigns per-connection
+  // device/record ids. The small records are the same-connection sibling and
+  // the errored device's next (valid) record after tail completion.
+  const tailBad = buildTailBlockSource(path.join(fixtureDir, 'tail64', 'bad-block.drec'), {
+    bad: true,
+    seed: 0xa17e,
+  });
+  add({
+    deviceId: 'tail64-bad',
+    recordId: 'parked-bad-block',
+    file: path.join('tail64', 'bad-block.drec'),
+    size: tailBad.size,
+    sha256: tailBad.sha256,
+    kind: 'tail-bad-block',
+  });
+
+  const tailGood = buildTailBlockSource(path.join(fixtureDir, 'tail64', 'good-block.drec'), {
+    bad: false,
+    seed: 0xb06d,
+  });
+  add({
+    deviceId: 'tail64-good',
+    recordId: 'parked-good-block',
+    file: path.join('tail64', 'good-block.drec'),
+    size: tailGood.size,
+    sha256: tailGood.sha256,
+    kind: 'tail-good-block',
+  });
+
+  const tailNext = buildExactValidRecord(
+    path.join(fixtureDir, 'tail64', 'next-good.drec'),
+    256 * 1024,
+    'tail64-next-device',
+    'good-next',
+    0xc0de,
+  );
+  add({
+    deviceId: 'tail64-next',
+    recordId: 'good-next',
+    file: path.join('tail64', 'next-good.drec'),
+    size: tailNext.size,
+    sha256: tailNext.sha256,
+    kind: 'tail-next',
+  });
+
+  const tailSibling = buildExactValidRecord(
+    path.join(fixtureDir, 'tail64', 'sibling-ok.drec'),
+    128 * 1024,
+    'tail64-sibling-device',
+    'sibling-ok',
+    0xd00d,
+  );
+  add({
+    deviceId: 'tail64-sibling',
+    recordId: 'sibling-ok',
+    file: path.join('tail64', 'sibling-ok.drec'),
+    size: tailSibling.size,
+    sha256: tailSibling.sha256,
+    kind: 'tail-sibling',
   });
 
   const manifest: FixtureManifest = {

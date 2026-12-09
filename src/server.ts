@@ -21,14 +21,13 @@ import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 
 import {
-  FrameDecoder,
+  StreamingFrameDecoder,
   FrameType,
   ProtocolError,
   PROTOCOL_VERSION,
   MAX_RECORD_BYTES,
   isValidId,
   parseBegin,
-  parseData,
   parseEnd,
   parseAbort,
   type DecodedFrame,
@@ -56,8 +55,12 @@ interface StreamCtx {
 interface ConnCtx {
   id: number;
   socket: net.Socket;
-  decoder: FrameDecoder;
+  decoder: StreamingFrameDecoder;
   streams: Map<number, StreamCtx>;
+  /** Stream targeted by the DATA frame currently streaming off the wire. */
+  dataCtx: StreamCtx | null;
+  /** Body bytes of the current DATA frame; counted into progress at frame end. */
+  dataFrameBytes: number;
   closed: boolean;
 }
 
@@ -120,15 +123,25 @@ export class ArchiveServer {
     const conn: ConnCtx = {
       id: ++this.connSeq,
       socket,
-      decoder: new FrameDecoder(),
+      decoder: null as unknown as StreamingFrameDecoder,
       streams: new Map(),
+      dataCtx: null,
+      dataFrameBytes: 0,
       closed: false,
     };
+    conn.decoder = new StreamingFrameDecoder(
+      {
+        onDataStart: (streamId) => this.onDataFrameStart(conn, streamId),
+        onDataBody: (chunk) => this.onDataFrameBody(conn, chunk),
+        onDataEnd: () => this.onDataFrameEnd(conn),
+      },
+      { onControlFrame: (frame) => this.onFrame(conn, frame) },
+    );
     socket.setNoDelay(true);
 
     socket.on('data', (chunk: Buffer) => {
       try {
-        conn.decoder.feed(chunk, (frame) => this.onFrame(conn, frame));
+        conn.decoder.feed(chunk);
       } catch (err) {
         this.log(`[tcp] conn=${conn.id} framing/protocol error: ${(err as Error).message}`);
         this.destroyConnection(conn);
@@ -179,9 +192,6 @@ export class ArchiveServer {
       }
       case FrameType.Begin:
         this.onBegin(conn, frame.payload);
-        return;
-      case FrameType.Data:
-        this.onData(conn, frame.payload);
         return;
       case FrameType.End:
         this.onEnd(conn, frame.payload);
@@ -248,16 +258,35 @@ export class ArchiveServer {
     );
   }
 
-  private onData(conn: ConnCtx, payload: Buffer): void {
-    const { streamId, chunk } = parseData(payload);
+  /**
+   * A DATA frame's 4-byte streamId has just been parsed (the frame itself may
+   * be only partially on the wire — this is what lets an unknown marker in the
+   * already-received entry header fail the record before a withheld tail is
+   * supplemented).
+   */
+  private onDataFrameStart(conn: ConnCtx, streamId: number): void {
     const ctx = conn.streams.get(streamId);
     if (!ctx) throw new ProtocolError(`DATA frame for unknown streamId ${streamId}`);
+    conn.dataCtx = ctx;
+    conn.dataFrameBytes = 0;
+  }
 
-    // A stream that already failed is drained: its remaining frames are
-    // discarded so the shared connection stays in framing sync and sibling
-    // streams (other devices, later records) keep working.
+  /**
+   * One arbitrary slice of a DATA frame's record body. Bytes are persisted,
+   * hashed and validated as they stream in (never buffered whole), so a
+   * near-4 MiB block with a short withheld tail keeps O(1) per-connection
+   * memory and an unknown marker in the received entry header is detected
+   * immediately. Progress accounting happens only at frame end
+   * ({@link onDataFrameEnd}): the repair bench counts only COMPLETE blocks.
+   */
+  private onDataFrameBody(conn: ConnCtx, chunk: Buffer): void {
+    const ctx = conn.dataCtx;
+    if (!ctx || chunk.length === 0) return;
+
+    // A stream that already failed is drained: the rest of this frame (and its
+    // later frames) are discarded so the shared connection stays in framing
+    // sync and sibling streams (other devices, later records) keep working.
     if (ctx.state !== 'active') return;
-    if (chunk.length === 0) return;
 
     try {
       fs.writeSync(ctx.fd, chunk, 0, chunk.length, ctx.filePos);
@@ -267,13 +296,23 @@ export class ArchiveServer {
     }
     ctx.filePos += chunk.length;
     ctx.hasher.update(chunk);
-    ctx.received += chunk.length;
-    this.store.touchProgress(ctx.rec, ctx.received);
+    conn.dataFrameBytes += chunk.length;
 
     ctx.validator.feed(chunk);
     if (ctx.validator.error) {
       this.failStream(ctx, ctx.validator.error.code, ctx.validator.error.message);
     }
+  }
+
+  /** The whole DATA frame (length prefix + type + payload) has arrived. */
+  private onDataFrameEnd(conn: ConnCtx): void {
+    const ctx = conn.dataCtx;
+    conn.dataCtx = null;
+    if (!ctx || ctx.state !== 'active') return;
+    // Count complete transport blocks only; a frame whose tail was withheld
+    // never reached this point and its prefix is not part of receivedBytes.
+    ctx.received += conn.dataFrameBytes;
+    this.store.touchProgress(ctx.rec, ctx.received);
   }
 
   private onEnd(conn: ConnCtx, payload: Buffer): void {

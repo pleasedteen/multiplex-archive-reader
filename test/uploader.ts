@@ -120,6 +120,24 @@ export class UploadConnection {
     await this.writeChaos(encodeEnd(streamId, endOffset), chaos);
   }
 
+  /**
+   * Write an already-encoded raw byte buffer and wait until the socket accepts
+   * the whole write. Used for the single near-4 MiB parked block prefix and
+   * for supplementing its withheld tail.
+   */
+  writeRaw(buf: Buffer): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (this.socket.destroyed) {
+        reject(new Error('cannot writeRaw: socket destroyed'));
+        return;
+      }
+      this.socket.write(buf, (err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+  }
+
   /** Flush and close the socket gracefully (FIN after queued bytes). */
   close(): Promise<void> {
     return new Promise((resolve) => {
@@ -251,4 +269,72 @@ export async function runInterleaved(
       }
     }
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Withheld near-4 MiB tail-block helpers (scenario E)                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Send `length` body bytes from `file` at `offset` as a sequence of COMPLETE
+ * DATA frames (each body slice wrapped in its own frame; frame bytes are still
+ * chaos-fragmented on the wire). The server progress counter therefore sees
+ * every one of these bytes as a complete block. Returns the number of body
+ * bytes sent.
+ */
+export async function sendBodyRegion(
+  conn: UploadConnection,
+  streamId: number,
+  file: string,
+  offset: number,
+  length: number,
+  chaos: ChaosRange = [1, 4096],
+  sliceRange: ChaosRange = [128 * 1024, 256 * 1024],
+): Promise<number> {
+  const fd = fs.openSync(file, 'r');
+  let sent = 0;
+  try {
+    while (sent < length) {
+      const want = Math.min(length - sent, randInt(sliceRange[0], sliceRange[1]));
+      const buf = Buffer.allocUnsafe(want);
+      const n = fs.readSync(fd, buf, 0, want, offset + sent);
+      if (n <= 0) throw new Error(`short read on ${file} at offset ${offset + sent}`);
+      const chunk = n === want ? buf : buf.subarray(0, n);
+      await conn.sendData(streamId, chunk, chaos);
+      sent += n;
+    }
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* ignore */
+    }
+  }
+  return sent;
+}
+
+export interface ParkedDataFrame {
+  /** Full encoded frame (u32 length prefix + type + payload). */
+  frame: Buffer;
+  /** Frame prefix actually written while parking (frame minus the tail). */
+  prefix: Buffer;
+  /** The withheld short tail as an independent copy (safe to retain). */
+  tail: Buffer;
+  /** Wire bytes in the parked prefix (length-prefix included). */
+  prefixWireBytes: number;
+}
+
+/**
+ * Encode one giant DATA frame and split off its final `withhold` bytes as the
+ * "short tail the controller holds back". The returned `tail` is copied so
+ * retaining it does not pin the whole multi-MiB frame Buffer.
+ */
+export function buildParkedDataFrame(streamId: number, bodyChunk: Buffer, withhold: number): ParkedDataFrame {
+  const frame = encodeData(streamId, bodyChunk);
+  if (withhold <= 0 || withhold >= frame.length) {
+    throw new Error(`invalid withheld tail ${withhold} for frame of ${frame.length} bytes`);
+  }
+  const prefix = frame.subarray(0, frame.length - withhold);
+  const tail = Buffer.from(frame.subarray(frame.length - withhold));
+  return { frame, prefix, tail, prefixWireBytes: prefix.length };
 }

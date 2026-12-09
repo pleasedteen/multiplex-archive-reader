@@ -5,12 +5,18 @@
  *
  * It generates local fixtures, spawns the single Node server process on
  * ephemeral loopback ports, and exercises every requirement:
- *   U  codec/validator fragmentation unit checks
+ *   U  codec/validator/streaming-decoder fragmentation unit checks
  *   A  3 controllers x 80 MiB interleaved on ONE connection + mid-upload
  *      queries + byte-exact downloads + RSS cap
  *   B  same-connection isolation: unknown marker, overrun, truncation,
  *      byte-at-a-time fragmentation, slow device stall, disconnect
  *   C  dedicated disconnect: pre-committed record stays downloadable
+ *   E  64 connections each emitting >=3.5 MiB then parked together on a
+ *      near-4 MiB block with a short withheld tail: 32 unknown-marker
+ *      blocks fail by record BEFORE tail fill and stay 404; after 补尾 the
+ *      sibling record and the errored device's next record download
+ *      byte-exact; 32 valid blocks are cut mid-wait ->
+ *      connection-closed-incomplete + 404
  *   D  archive layout, registry counts, peak RSS <= 192 MiB, 80 s budget
  *
  * Every assertion prints one `PASS`/`FAIL` line as soon as it completes.
@@ -26,13 +32,26 @@ import { Readable } from 'node:stream';
 
 import { generateFixtures, type FixtureEntry, type FixtureManifest } from './fixtures';
 import {
+  TAIL64_CONNECTIONS,
+  TAIL64_FILL_COUNT,
+  TAIL64_DROP_COUNT,
+  TAIL64_MIN_WIRE_BYTES,
+  TAIL64_WITHHELD_TAIL,
+  TAIL64_FRAME_LEN,
+  TAIL64_GIANT_BODY,
+  TAIL64_PREFIX_BYTES,
+} from './fixtures';
+import {
   UploadConnection,
   runInterleaved,
   createGate,
+  sendBodyRegion,
+  buildParkedDataFrame,
   type RunSpec,
 } from './uploader';
 import {
   FrameDecoder,
+  StreamingFrameDecoder,
   FrameType,
   parseData,
   encodeData,
@@ -350,6 +369,101 @@ function runUnitChecks(): void {
   const vBad = new EntryStreamValidator(badBody.length);
   for (let i = 0; i < badBody.length; i += 1) vBad.feed(badBody.subarray(i, i + 1));
   check('U4', '逐字节碎片下仍能识别无法识别的条目标记', vBad.error?.code === 'unknown-marker', vBad.error?.message ?? 'no error');
+
+  // U5: a near-4 MiB-class DATA frame with its short tail withheld streams the
+  // received prefix to the validator, which must flag the unknown marker in
+  // the entry header BEFORE the frame completes; the decoder must not emit
+  // onDataEnd while the tail is missing.
+  {
+    const uhPayload = Buffer.from('{"ok":true}', 'utf8');
+    const uh = Buffer.alloc(6 + uhPayload.length);
+    uh.writeUInt16BE(EntryMarker.RecordHeader, 0);
+    uh.writeUInt32BE(uhPayload.length, 2);
+    uhPayload.copy(uh, 6);
+    const umh = Buffer.alloc(6);
+    umh.writeUInt16BE(0xbEEF, 0);
+    umh.writeUInt32BE(4 * MiB >>> 0, 2);
+    const bigBody = Buffer.concat([uh, umh, Buffer.alloc(256 * 1024, 0x5a)]);
+    const bigFrame = encodeData(777, bigBody);
+    const withhold = 64;
+    const bigPrefix = bigFrame.subarray(0, bigFrame.length - withhold);
+    const bigTail = Buffer.from(bigFrame.subarray(bigFrame.length - withhold));
+
+    const vEarly = new EntryStreamValidator(bigBody.length + 4 * MiB);
+    let earlyId = -1;
+    let earlyBodyBytes = 0;
+    let ends = 0;
+    const dec = new StreamingFrameDecoder(
+      {
+        onDataStart: (sid) => {
+          earlyId = sid;
+        },
+        onDataBody: (c) => {
+          earlyBodyBytes += c.length;
+          vEarly.feed(c);
+        },
+        onDataEnd: () => {
+          ends += 1;
+        },
+      },
+      {
+        onControlFrame: () => {
+          throw new Error('U5: no control frame expected inside a DATA frame test');
+        },
+      },
+    );
+    let off = 0;
+    while (off < bigPrefix.length) {
+      const n = Math.min(bigPrefix.length - off, 1 + ((off * 37) % 5000));
+      dec.feed(bigPrefix.subarray(off, off + n));
+      off += n;
+    }
+    const codeBeforeTail = vEarly.error?.code ?? null;
+    const endsBeforeTail = ends;
+    dec.feed(bigTail);
+    check(
+      'U5',
+      '近 4MiB 传输块扣留短尾时：前缀中的未知标记头在补尾前即判 unknown-marker，且帧末回调只在补尾后发生',
+      earlyId === 777 &&
+        codeBeforeTail === 'unknown-marker' &&
+        endsBeforeTail === 0 &&
+        ends === 1 &&
+        earlyBodyBytes === bigBody.length,
+      `streamId=${earlyId} earlyCode=${codeBeforeTail} endsBeforeTail=${endsBeforeTail} body=${earlyBodyBytes}/${bigBody.length}`,
+    );
+  }
+
+  // U6: byte-by-byte streaming decode of a normal DATA frame reassembles the
+  // stream id and exact body and fires onDataEnd exactly once.
+  {
+    const body = Buffer.from('streaming-decoder-body', 'utf8');
+    const frame = encodeData(888, body);
+    let gotId = -1;
+    const parts: Buffer[] = [];
+    let ends = 0;
+    const dec = new StreamingFrameDecoder(
+      {
+        onDataStart: (sid) => {
+          gotId = sid;
+        },
+        onDataBody: (c) => {
+          parts.push(Buffer.from(c));
+        },
+        onDataEnd: () => {
+          ends += 1;
+        },
+      },
+      { onControlFrame: () => undefined },
+    );
+    for (let i = 0; i < frame.length; i += 1) dec.feed(Buffer.from([frame[i]]));
+    const gotBody = Buffer.concat(parts);
+    check(
+      'U6',
+      '流式帧解码器逐字节到达时完整还原 DATA streamId/正文且 onDataEnd 恰一次',
+      gotId === 888 && gotBody.toString('utf8') === body.toString('utf8') && ends === 1,
+      `id=${gotId} body=${gotBody.length}/${body.length} ends=${ends}`,
+    );
+  }
 }
 
 /* ---------------- scenarios ---------------- */
@@ -635,6 +749,359 @@ async function runScenarioC(manifest: FixtureManifest): Promise<void> {
   await conn.close().catch(() => undefined);
 }
 
+/* ---------------- E: 64 connections x >=3.5 MiB parked tail blocks ---------------- */
+
+interface ParkedTailConn {
+  i: number;
+  cohort: 'fill' | 'drop';
+  conn: UploadConnection;
+  device: string;
+  record: string;
+  tail: Buffer;
+  wireBytes: number;
+}
+
+async function fetchJsonStatus(device: string, record: string): Promise<{ status: number; json: any }> {
+  const url = `${BASE}/api/download?device=${encodeURIComponent(device)}&record=${encodeURIComponent(record)}`;
+  const res = await fetch(url);
+  const json = await res.json().catch(() => null);
+  return { status: res.status, json };
+}
+
+async function runScenarioE(manifest: FixtureManifest): Promise<void> {
+  const eStart = Date.now();
+  const byKind = new Map(manifest.fixtures.map((f) => [f.kind, f]));
+  const badTpl = byKind.get('tail-bad-block');
+  const goodTpl = byKind.get('tail-good-block');
+  const nextTpl = byKind.get('tail-next');
+  const sibTpl = byKind.get('tail-sibling');
+  if (!badTpl || !goodTpl || !nextTpl || !sibTpl) throw new Error('E: tail64 fixtures missing from manifest');
+
+  const badFile = path.join(FIXTURE_DIR, badTpl.file);
+  const goodFile = path.join(FIXTURE_DIR, goodTpl.file);
+  const badWhole = fs.readFileSync(badFile);
+  const goodWhole = fs.readFileSync(goodFile);
+  const badGiant = badWhole.subarray(TAIL64_PREFIX_BYTES, TAIL64_PREFIX_BYTES + TAIL64_GIANT_BODY);
+  const goodGiant = goodWhole.subarray(TAIL64_PREFIX_BYTES, TAIL64_PREFIX_BYTES + TAIL64_GIANT_BODY);
+  if (badGiant.length !== TAIL64_GIANT_BODY || goodGiant.length !== TAIL64_GIANT_BODY) {
+    throw new Error('E: tail giant-region geometry mismatch');
+  }
+
+  let parked: ParkedTailConn[] = [];
+  try {
+    /**
+     * Park one connection: HELLO + BEGIN, the 2 MiB prefix as complete DATA
+     * frames (progress counts these), then one near-4 MiB DATA frame whose
+     * final 512-byte tail is withheld. The giant block's first entry header
+     * carries 0xBEEF (fill cohort) or a known DiagBlob marker (drop cohort).
+     */
+    const parkOne = async (i: number): Promise<ParkedTailConn> => {
+      const fill = i < TAIL64_FILL_COUNT;
+      const cohort: ParkedTailConn['cohort'] = fill ? 'fill' : 'drop';
+      const ord = fill ? i : i - TAIL64_FILL_COUNT;
+      const tag = String(ord).padStart(2, '0');
+      const device = fill ? `etf-${tag}` : `etd-${tag}`;
+      const record = fill ? 'bad-tail' : 'partial-block';
+      const tpl = fill ? badTpl : goodTpl;
+      const giant = fill ? badGiant : goodGiant;
+      const file = path.join(FIXTURE_DIR, tpl.file);
+
+      const conn = new UploadConnection(tcpPortGlobal);
+      await conn.ready();
+      await conn.sendHello([1, 4096]);
+      await conn.sendBegin(
+        { ...tpl, file, streamId: 1, deviceId: device, recordId: record } as RunSpec,
+        [1, 4096],
+      );
+      const prefixSent = await sendBodyRegion(
+        conn,
+        1,
+        file,
+        0,
+        TAIL64_PREFIX_BYTES,
+        [1, 4096],
+        [128 * 1024, 256 * 1024],
+      );
+      if (prefixSent !== TAIL64_PREFIX_BYTES) {
+        throw new Error(`E: prefix sent ${prefixSent} != ${TAIL64_PREFIX_BYTES} on conn ${i}`);
+      }
+
+      const block = buildParkedDataFrame(1, giant, TAIL64_WITHHELD_TAIL);
+      await conn.writeRaw(block.prefix);
+      return {
+        i,
+        cohort,
+        conn,
+        device,
+        record,
+        tail: block.tail,
+        wireBytes: conn.socket.bytesWritten,
+      };
+    };
+
+    const parkStart = Date.now();
+    parked = await Promise.all(
+      Array.from({ length: TAIL64_CONNECTIONS }, (_, i) => parkOne(i)),
+    );
+    const parkMs = Date.now() - parkStart;
+    const fillHandles = parked.filter((p) => p.cohort === 'fill');
+    const dropHandles = parked.filter((p) => p.cohort === 'drop');
+
+    const minWire = Math.min(...parked.map((p) => p.wireBytes));
+    const maxWire = Math.max(...parked.map((p) => p.wireBytes));
+    check(
+      'E1',
+      `64 条连接各发出 ≥3.5 MiB 后同时停在“扣留短尾的近 4MiB 传输块”上 (搭建 ${(parkMs / 1000).toFixed(1)}s)`,
+      parked.length === TAIL64_CONNECTIONS &&
+        fillHandles.length === TAIL64_FILL_COUNT &&
+        dropHandles.length === TAIL64_DROP_COUNT &&
+        parked.every((p) => !p.conn.socket.destroyed && p.wireBytes >= TAIL64_MIN_WIRE_BYTES),
+      `bytesWritten min=${(minWire / MiB).toFixed(2)}MiB max=${(maxWire / MiB).toFixed(2)}MiB (门槛 3.5)；` +
+        `fill=${fillHandles.length} drop=${dropHandles.length}；每块扣留=${TAIL64_WITHHELD_TAIL}B，` +
+        `giantFrame=${(TAIL64_FRAME_LEN / MiB).toFixed(4)}MiB，完整前缀=${TAIL64_PREFIX_BYTES / MiB}MiB`,
+    );
+
+    // Wait for server-side convergence of the parked state.
+    const convergeDeadline = Date.now() + 25_000;
+    let queries: Array<{ status: number; json: any }> = [];
+    let converged = false;
+    while (Date.now() < convergeDeadline) {
+      queries = await Promise.all(parked.map((p) => getRecord(p.device, p.record)));
+      const ok = queries.every((q, idx) => {
+        const p = parked[idx];
+        if (q.status !== 200 || !q.json) return false;
+        if (p.cohort === 'fill') {
+          return (
+            q.json.status === 'failed' &&
+            q.json.reason === 'unknown-marker' &&
+            q.json.receivedBytes === TAIL64_PREFIX_BYTES
+          );
+        }
+        return q.json.status === 'receiving' && q.json.receivedBytes === TAIL64_PREFIX_BYTES;
+      });
+      if (ok) {
+        converged = true;
+        break;
+      }
+      await sleep(100);
+    }
+
+    const fillQueries = fillHandles.map((p) => queries[parked.indexOf(p)]);
+    const dropQueries = dropHandles.map((p) => queries[parked.indexOf(p)]);
+    const fillEarlyFailed = fillQueries.filter(
+      (q) => q.json?.status === 'failed' && q.json?.reason === 'unknown-marker',
+    ).length;
+    const dropReceiving = dropQueries.filter((q) => q.json?.status === 'receiving').length;
+    const sampleBad = fillHandles[0]
+      ? await getRecord(fillHandles[0].device, fillHandles[0].record)
+      : null;
+
+    check(
+      'E2',
+      '补尾之前：32 条已收到未知标记条目头的坏块记录均可按设备+记录查到 failed/unknown-marker',
+      converged && fillEarlyFailed === TAIL64_FILL_COUNT,
+      `earlyFailed=${fillEarlyFailed}/${TAIL64_FILL_COUNT}；样例 ${fillHandles[0]?.device}/${fillHandles[0]?.record} ` +
+        `=> ${sampleBad?.json?.status}/${sampleBad?.json?.reason ?? '-'}；${sampleBad?.json?.detail ?? ''}`,
+    );
+
+    // Collect the pre-tail download verdicts for both cohorts up front.
+    const [preTailDownloads, parkedDropDownloads] = await Promise.all([
+      Promise.all(fillHandles.map((p) => fetchJsonStatus(p.device, p.record))),
+      Promise.all(dropHandles.map((p) => fetchJsonStatus(p.device, p.record))),
+    ]);
+    const preTail404 = preTailDownloads.filter(
+      (d) => d.status === 404 && d.json?.error === 'record-failed' && d.json?.reason === 'unknown-marker',
+    ).length;
+    check(
+      'E3',
+      '补尾前 32 份未知标记坏记录的正文一律不可下载 (HTTP 404 record-failed)',
+      preTail404 === TAIL64_FILL_COUNT,
+      `404/unknown-marker=${preTail404}/${TAIL64_FILL_COUNT}`,
+    );
+
+    const progressValues = [...new Set(queries.map((q) => q.json?.receivedBytes))];
+    check(
+      'E4',
+      '维修台接收进度仍只计完整块：半到的近 4MiB 块前缀不计入 receivedBytes（64 条均=完整前缀 2MiB）',
+      progressValues.length === 1 && progressValues[0] === TAIL64_PREFIX_BYTES,
+      `receivedBytes 取值={${progressValues.join(',')}} 期望=${TAIL64_PREFIX_BYTES}`,
+    );
+
+    const drop409 = parkedDropDownloads.filter((d) => d.status === 409).length;
+    check(
+      'E5',
+      '中途断开组 32 条有效大块记录在同时等候期间保持 receiving，下载请求被 409 拒绝',
+      dropReceiving === TAIL64_DROP_COUNT && drop409 === TAIL64_DROP_COUNT,
+      `receiving=${dropReceiving}/${TAIL64_DROP_COUNT}；download 409=${drop409}/${TAIL64_DROP_COUNT}`,
+    );
+
+    // Simultaneous action: supplement every fill cohort's withheld tail and
+    // abruptly destroy every drop cohort connection.
+    const actionStart = Date.now();
+    await Promise.all([
+      ...fillHandles.map((p) => p.conn.writeRaw(p.tail)),
+      ...dropHandles.map(async (p) => {
+        p.conn.destroy();
+      }),
+    ]);
+    const actionMs = Date.now() - actionStart;
+
+    // Tail completion must not overwrite the early unknown-marker verdict.
+    const afterTailQueries = await Promise.all(fillHandles.map((p) => getRecord(p.device, p.record)));
+    const stillBad = afterTailQueries.filter(
+      (q) => q.json?.status === 'failed' && q.json?.reason === 'unknown-marker',
+    ).length;
+    check(
+      'E6',
+      '坏块补齐（短尾到达、大块帧完整）后该记录仍为 failed/unknown-marker，失败结论不被补尾覆盖',
+      stillBad === TAIL64_FILL_COUNT,
+      `stillUnknownMarker=${stillBad}/${TAIL64_FILL_COUNT}；补尾+断开动作并发耗时=${(actionMs / 1000).toFixed(2)}s`,
+    );
+
+    // Disconnect cohort converges to connection-closed-incomplete.
+    const dropDeadline = Date.now() + 15_000;
+    let postDropQueries: Array<{ status: number; json: any }> = [];
+    let dropClosed = false;
+    while (Date.now() < dropDeadline) {
+      postDropQueries = await Promise.all(dropHandles.map((p) => getRecord(p.device, p.record)));
+      if (
+        postDropQueries.every(
+          (q) =>
+            q.status === 200 &&
+            q.json.status === 'failed' &&
+            String(q.json.reason ?? '').includes('connection-closed-incomplete'),
+        )
+      ) {
+        dropClosed = true;
+        break;
+      }
+      await sleep(100);
+    }
+    const dropClosedCount = postDropQueries.filter(
+      (q) => q.json?.status === 'failed' && String(q.json?.reason ?? '').includes('connection-closed'),
+    ).length;
+    check(
+      'E7',
+      '32 条等候中的连接中途断开后，未收尾大块记录全部按记录报告 failed/connection-closed-incomplete',
+      dropClosed,
+      `closedFailed=${dropClosedCount}/${TAIL64_DROP_COUNT}`,
+    );
+
+    const postDropDownloads = await Promise.all(
+      dropHandles.map((p) => fetchJsonStatus(p.device, p.record)),
+    );
+    const postDrop404 = postDropDownloads.filter(
+      (d) => d.status === 404 && d.json?.error === 'record-failed' && d.json?.reason === 'connection-closed-incomplete',
+    ).length;
+    check(
+      'E8',
+      '中途断开组 32 份记录的半到正文已删除，下载一律 404 (connection-closed-incomplete)',
+      postDrop404 === TAIL64_DROP_COUNT,
+      `404/connection-closed=${postDrop404}/${TAIL64_DROP_COUNT}`,
+    );
+
+    // Same connections now carry the sibling record and the errored device's
+    // NEXT record; upload both (interleaved per connection) concurrently.
+    const followStart = Date.now();
+    await Promise.all(
+      fillHandles.map(async (p) => {
+        const tag = String(p.i).padStart(2, '0');
+        const sibDevice = `etp-${tag}`;
+        const sibSpec: RunSpec = {
+          ...sibTpl,
+          file: path.join(FIXTURE_DIR, sibTpl.file),
+          streamId: 2,
+          deviceId: sibDevice,
+          recordId: 'sibling-ok',
+        };
+        const nextSpec: RunSpec = {
+          ...nextTpl,
+          file: path.join(FIXTURE_DIR, nextTpl.file),
+          streamId: 3,
+          deviceId: p.device,
+          recordId: 'good-next',
+        };
+        await runInterleaved(p.conn, {
+          specs: [sibSpec, nextSpec],
+          chaos: [1, 4096],
+          readChunk: [8192, 65536],
+        });
+      }),
+    );
+    const followMs = Date.now() - followStart;
+
+    const sibDtos = await Promise.all(
+      fillHandles.map((p) =>
+        waitStatus(`etp-${String(p.i).padStart(2, '0')}`, 'sibling-ok', AVAILABLE, 30_000),
+      ),
+    );
+    const nextDtos = await Promise.all(
+      fillHandles.map((p) => waitStatus(p.device, 'good-next', AVAILABLE, 30_000)),
+    );
+    const sibAvailable = sibDtos.filter(
+      (r) => r.status === 'available' && r.size === sibTpl.size && r.sha256 === sibTpl.sha256,
+    ).length;
+    const nextAvailable = nextDtos.filter(
+      (r) => r.status === 'available' && r.size === nextTpl.size && r.sha256 === nextTpl.sha256,
+    ).length;
+    check(
+      'E9',
+      `补尾后的 32 条连接上，同一连接的其他记录 etp-*/sibling-ok 全部 available 且 sha256 匹配 (并发上传 ${(followMs / 1000).toFixed(1)}s)`,
+      sibAvailable === TAIL64_FILL_COUNT,
+      `sibling available=${sibAvailable}/${TAIL64_FILL_COUNT} bytes=${sibTpl.size}`,
+    );
+    check(
+      'E10',
+      '出错设备 etf-* 的下一份记录 good-next 在同一连接上全部 available 且 sha256 匹配',
+      nextAvailable === TAIL64_FILL_COUNT,
+      `next available=${nextAvailable}/${TAIL64_FILL_COUNT} bytes=${nextTpl.size}`,
+    );
+
+    // Byte-exact downloads for all 64 follow-up records (per-record lines).
+    let downloadFailures = 0;
+    for (const p of fillHandles) {
+      const tag = String(p.i).padStart(2, '0');
+      const sibEntry: FixtureEntry = { ...sibTpl, deviceId: `etp-${tag}`, recordId: 'sibling-ok' };
+      if (!(await verifyDownload(sibEntry, `E9S${tag}`))) downloadFailures += 1;
+      const nextEntry: FixtureEntry = { ...nextTpl, deviceId: p.device, recordId: 'good-next' };
+      if (!(await verifyDownload(nextEntry, `E10N${tag}`))) downloadFailures += 1;
+    }
+
+    // The early-failed bodies stay 404 after all later activity/downloads.
+    const finalBadDownloads = await Promise.all(
+      fillHandles.map((p) => fetchJsonStatus(p.device, p.record)),
+    );
+    const finalBad404 = finalBadDownloads.filter(
+      (d) => d.status === 404 && d.json?.reason === 'unknown-marker',
+    ).length;
+    check(
+      'E11',
+      '本轮查询与全部下载结束后，32 份坏块记录正文仍 404（归档目录无其正文）',
+      finalBad404 === TAIL64_FILL_COUNT && downloadFailures === 0,
+      `badStill404=${finalBad404}/${TAIL64_FILL_COUNT}；后续下载比对失败=${downloadFailures}/64`,
+    );
+
+    const eMs = Date.now() - eStart;
+    check(
+      'E12',
+      '64 连接同时等候 + 补尾 + 断开 + 64 份后续下载的 E 场景在 60 秒内完成',
+      eMs < 60_000,
+      `E 场景耗时=${(eMs / 1000).toFixed(1)}s（park=${(parkMs / 1000).toFixed(1)}s，后续上传=${(followMs / 1000).toFixed(1)}s）`,
+    );
+  } finally {
+    // Ensure every harness-side socket is released even if an assertion threw.
+    await Promise.all(
+      parked.map(async (p) => {
+        try {
+          if (!p.conn.socket.destroyed) p.conn.destroy();
+        } catch {
+          /* ignore */
+        }
+      }),
+    );
+  }
+}
+
 /* ---------------- main ---------------- */
 
 async function main(): Promise<number> {
@@ -653,8 +1120,8 @@ async function main(): Promise<number> {
   const fixtureBytes = manifest.fixtures.reduce((a, f) => a + f.size, 0);
   check(
     'F1',
-    '本地归档夹具已生成 (含 3×80MiB 与全部故障样本)',
-    manifest.fixtures.length === 12 && fixtureBytes >= 3 * 80 * MiB,
+    '本地归档夹具已生成 (含 3×80MiB、全部故障样本与 64 连接尾块模板)',
+    manifest.fixtures.length === 16 && fixtureBytes >= 3 * 80 * MiB + 2 * TAIL64_PREFIX_BYTES,
     `${manifest.fixtures.length} 份 / ${(fixtureBytes / MiB).toFixed(1)} MiB / ${((Date.now() - genStart) / 1000).toFixed(1)}s`,
   );
 
@@ -685,7 +1152,14 @@ async function main(): Promise<number> {
     await runSection('A', '三台设备 × 80 MiB 同连接交错上传', () => runScenarioA(manifest));
     await runSection('B', '同连接失败隔离 / 截断 / 越界 / 未知标记 / 慢设备 / 断开', () => runScenarioB(manifest));
     await runSection('C', '独立连接断开场景', () => runScenarioC(manifest));
+    await runSection(
+      'E',
+      '64 连接 ×≥3.5MiB 同时等候：未知标记短尾补尾 / 中途断开 / 同连接与出错设备后续记录下载',
+      () => runScenarioE(manifest),
+    );
 
+    // Stop the peak-RSS sampler only after E's queries AND downloads finish,
+    // so VmHWM covers the full 64-connection load ("服务启动到本轮查询和下载结束").
     mem = sampler.stop();
     sampler = null;
 
@@ -700,8 +1174,8 @@ async function main(): Promise<number> {
       const metas = allFiles.filter((f) => f.endsWith('.meta.json'));
       check(
         'D1',
-        '归档目录恰有 7 份可用正文与 7 份元数据 (5 份失败正文未落盘)',
-        drecs.length === 7 && metas.length === 7,
+        '归档目录恰有 71 份可用正文与 71 份元数据 (A/B/C 7 份 + E 补尾组 64 份后续记录；失败正文均未落盘)',
+        drecs.length === 71 && metas.length === 71,
         `drec=${drecs.length} meta=${metas.length}`,
       );
 
@@ -721,8 +1195,8 @@ async function main(): Promise<number> {
 
       check(
         'D4',
-        '查询统计计数正确: 7 available / 5 failed / 0 receiving',
-        stats.counts?.available === 7 && stats.counts?.failed === 5 && stats.counts?.receiving === 0,
+        '查询统计计数正确: 71 available / 69 failed / 0 receiving (A/B/C: 7/5；E: 64 后续可用 + 64 尾块失败)',
+        stats.counts?.available === 71 && stats.counts?.failed === 69 && stats.counts?.receiving === 0,
         JSON.stringify(stats.counts),
       );
 
