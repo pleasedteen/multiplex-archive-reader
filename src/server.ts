@@ -21,19 +21,19 @@ import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 
 import {
-  FrameDecoder,
   FrameType,
   ProtocolError,
   PROTOCOL_VERSION,
   MAX_RECORD_BYTES,
   isValidId,
   parseBegin,
-  parseData,
   parseEnd,
   parseAbort,
   type DecodedFrame,
 } from './protocol';
-import { EntryStreamValidator } from './validator';
+import { StreamingFramePump } from './pump';
+import { ConnectionRecorder } from './recording';
+import { EntryStreamValidator, type FaultFieldInfo } from './validator';
 import { ArchiveStore, type RecordInfo } from './store';
 
 interface StreamCtx {
@@ -56,9 +56,12 @@ interface StreamCtx {
 interface ConnCtx {
   id: number;
   socket: net.Socket;
-  decoder: FrameDecoder;
+  pump: StreamingFramePump;
+  recorder: ConnectionRecorder;
   streams: Map<number, StreamCtx>;
   closed: boolean;
+  startedAt: number;
+  endedAt?: number;
 }
 
 export interface ServerOptions {
@@ -68,17 +71,43 @@ export interface ServerOptions {
   log?: (line: string) => void;
 }
 
+export interface ConnectionStreamDto {
+  streamId: number;
+  deviceId: string;
+  recordId: string;
+  state: string;
+  receivedBytes: number;
+  declaredLength: number;
+}
+
+export interface ConnectionDto {
+  connectionId: number;
+  startedAt: string;
+  endedAt: string | null;
+  remoteAddress: string | null;
+  remotePort: number | null;
+  bytes: number;
+  recordingPath: string;
+  recordingUrl: string;
+  streams: ConnectionStreamDto[];
+}
+
 export class ArchiveServer {
   readonly store: ArchiveStore;
+  readonly recordingsDir: string;
   tcpPort = 0;
   httpPort = 0;
   private tcpServer: net.Server | null = null;
   private httpServer: http.Server | null = null;
   private connSeq = 0;
+  /** All upload connections ever accepted (kept after close so recordings stay queryable). */
+  private readonly conns = new Map<number, ConnCtx>();
   private readonly log: (line: string) => void;
 
   constructor(private readonly opts: ServerOptions) {
     this.store = new ArchiveStore(opts.dataDir);
+    this.recordingsDir = path.join(opts.dataDir, 'recordings');
+    fs.mkdirSync(this.recordingsDir, { recursive: true });
     this.log = opts.log ?? ((line: string) => process.stdout.write(`${line}\n`));
   }
 
@@ -117,18 +146,31 @@ export class ArchiveServer {
   /* -------------------------------------------------------------- */
 
   private onConnection(socket: net.Socket): void {
+    const id = ++this.connSeq;
+    const recorder = new ConnectionRecorder(this.recordingsDir, id);
     const conn: ConnCtx = {
-      id: ++this.connSeq,
+      id,
       socket,
-      decoder: new FrameDecoder(),
+      pump: new StreamingFramePump(),
+      recorder,
       streams: new Map(),
       closed: false,
+      startedAt: Date.now(),
     };
+    this.conns.set(id, conn);
     socket.setNoDelay(true);
 
     socket.on('data', (chunk: Buffer) => {
       try {
-        conn.decoder.feed(chunk, (frame) => this.onFrame(conn, frame));
+        // 1) Record the exact raw wire bytes for repair-side verification.
+        conn.recorder.write(chunk);
+        // 2) Stream frames; DATA body ranges are validated while the frame is
+        //    still only partially received.
+        conn.pump.feed(chunk, {
+          onControlFrame: (type, payload) => this.onFrame(conn, { type, payload }),
+          onDataBody: (streamId, body, connectionOffset) =>
+            this.onDataBody(conn, streamId, body, connectionOffset),
+        });
       } catch (err) {
         this.log(`[tcp] conn=${conn.id} framing/protocol error: ${(err as Error).message}`);
         this.destroyConnection(conn);
@@ -141,7 +183,8 @@ export class ArchiveServer {
     socket.on('close', () => this.handleConnectionClose(conn));
 
     this.log(
-      `[tcp] conn=${conn.id} connected from ${socket.remoteAddress}:${socket.remotePort}`,
+      `[tcp] conn=${conn.id} connected from ${socket.remoteAddress}:${socket.remotePort} ` +
+        `recording=${recorder.filePath}`,
     );
   }
 
@@ -152,6 +195,8 @@ export class ArchiveServer {
   private handleConnectionClose(conn: ConnCtx): void {
     if (conn.closed) return;
     conn.closed = true;
+    conn.endedAt = Date.now();
+    conn.recorder.close();
     let unfinished = 0;
     for (const ctx of conn.streams.values()) {
       if (ctx.state === 'active') {
@@ -164,11 +209,14 @@ export class ArchiveServer {
       }
     }
     this.log(
-      `[tcp] conn=${conn.id} closed (streams=${conn.streams.size}, unfinishedFailed=${unfinished})`,
+      `[tcp] conn=${conn.id} closed (bytes=${conn.recorder.bytes}, streams=${conn.streams.size}, unfinishedFailed=${unfinished})`,
     );
   }
 
   private onFrame(conn: ConnCtx, frame: DecodedFrame): void {
+    // DATA frames are streamed directly by StreamingFramePump (see
+    // onDataBody) so field-level failures are visible mid-frame; this
+    // dispatcher only handles the small control frames.
     switch (frame.type) {
       case FrameType.Hello: {
         const version = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 0;
@@ -180,9 +228,6 @@ export class ArchiveServer {
       case FrameType.Begin:
         this.onBegin(conn, frame.payload);
         return;
-      case FrameType.Data:
-        this.onData(conn, frame.payload);
-        return;
       case FrameType.End:
         this.onEnd(conn, frame.payload);
         return;
@@ -190,7 +235,7 @@ export class ArchiveServer {
         this.onAbort(conn, frame.payload);
         return;
       default:
-        throw new ProtocolError(`unknown frame type 0x${frame.type.toString(16)}`);
+        throw new ProtocolError(`unexpected frame type 0x${frame.type.toString(16)}`);
     }
   }
 
@@ -213,6 +258,9 @@ export class ArchiveServer {
       // Same device/record key already exists in this process (e.g. retry).
       throw new ProtocolError((err as Error).message);
     }
+    rec.connectionId = conn.id;
+    rec.streamId = msg.streamId;
+    rec.recordingPath = conn.recorder.filePath;
 
     const spoolPath = this.store.spoolPath(conn.id, msg.streamId);
     const archivePath = this.store.archivePathFor(msg.deviceId, msg.recordId);
@@ -248,12 +296,23 @@ export class ArchiveServer {
     );
   }
 
-  private onData(conn: ConnCtx, payload: Buffer): void {
-    const { streamId, chunk } = parseData(payload);
+  /**
+   * Process one contiguous range of a DATA frame's body bytes, delivered by
+   * the pump as soon as those bytes arrive — even if the enclosing frame is
+   * only half received. `connectionOffset` is the byte's position in the raw
+   * connection recording and is forwarded to the validator for fault mapping.
+   */
+  private onDataBody(
+    conn: ConnCtx,
+    streamId: number,
+    chunk: Buffer,
+    connectionOffset: number,
+  ): void {
     const ctx = conn.streams.get(streamId);
     if (!ctx) throw new ProtocolError(`DATA frame for unknown streamId ${streamId}`);
 
-    // A stream that already failed is drained: its remaining frames are
+    // A stream that already failed is drained: its remaining body bytes
+    // (including the tail of the very frame that triggered the failure) are
     // discarded so the shared connection stays in framing sync and sibling
     // streams (other devices, later records) keep working.
     if (ctx.state !== 'active') return;
@@ -270,9 +329,14 @@ export class ArchiveServer {
     ctx.received += chunk.length;
     this.store.touchProgress(ctx.rec, ctx.received);
 
-    ctx.validator.feed(chunk);
+    ctx.validator.feed(chunk, connectionOffset);
     if (ctx.validator.error) {
-      this.failStream(ctx, ctx.validator.error.code, ctx.validator.error.message);
+      this.failStream(
+        ctx,
+        ctx.validator.error.code,
+        ctx.validator.error.message,
+        ctx.validator.faultField ?? undefined,
+      );
     }
   }
 
@@ -344,7 +408,12 @@ export class ArchiveServer {
     }
   }
 
-  private failStream(ctx: StreamCtx, reason: string, detail: string): void {
+  private failStream(
+    ctx: StreamCtx,
+    reason: string,
+    detail: string,
+    faultField?: FaultFieldInfo,
+  ): void {
     if (ctx.state !== 'active') return;
     ctx.state = 'failed';
     this.closeFd(ctx);
@@ -353,7 +422,7 @@ export class ArchiveServer {
     } catch {
       // spool may already be gone; nothing to do.
     }
-    this.store.fail(ctx.rec, reason, detail);
+    this.store.fail(ctx.rec, reason, detail, faultField);
     this.log(`[record] FAILED ${ctx.deviceId}/${ctx.recordId} code=${reason} :: ${detail}`);
   }
 
@@ -424,6 +493,59 @@ export class ArchiveServer {
 
       if (req.method === 'GET' && pathname === '/api/download') {
         this.handleDownload(url, res);
+        return;
+      }
+
+      if (req.method === 'GET' && (pathname === '/api/connections' || pathname === '/api/connections/')) {
+        this.sendJson(res, 200, { connections: this.listConnectionDtos() });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/connection') {
+        this.handleConnectionQuery(url, res);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/connections/')) {
+        const idText = pathname.slice('/api/connections/'.length);
+        const id = Number(idText);
+        if (!Number.isInteger(id) || id < 1) {
+          this.sendJson(res, 400, { error: 'invalid-connection-id' });
+          return;
+        }
+        const dto = this.connectionDto(id);
+        if (!dto) {
+          this.sendJson(res, 404, { error: 'connection-not-found', connectionId: id });
+          return;
+        }
+        this.sendJson(res, 200, dto);
+        return;
+      }
+
+      if (req.method === 'GET' && (pathname === '/api/recording' || pathname === '/api/recordings')) {
+        this.handleRecording(url, res);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/recording/')) {
+        const idText = pathname.slice('/api/recording/'.length);
+        const id = Number(idText);
+        if (!Number.isInteger(id) || id < 1) {
+          this.sendJson(res, 400, { error: 'invalid-connection-id' });
+          return;
+        }
+        this.streamRecording(id, res);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/recordings/')) {
+        const idText = pathname.slice('/api/recordings/'.length);
+        const id = Number(idText);
+        if (!Number.isInteger(id) || id < 1) {
+          this.sendJson(res, 400, { error: 'invalid-connection-id' });
+          return;
+        }
+        this.streamRecording(id, res);
         return;
       }
 
@@ -502,6 +624,123 @@ export class ArchiveServer {
     stream.pipe(res);
   }
 
+  /* -------------------------------------------------------------- */
+  /* Connection recordings (repair-side wire verification)            */
+  /* -------------------------------------------------------------- */
+
+  private listConnectionDtos(): ConnectionDto[] {
+    return [...this.conns.values()]
+      .sort((a, b) => a.id - b.id)
+      .map((c) => this.toConnectionDto(c));
+  }
+
+  private connectionDto(id: number): ConnectionDto | null {
+    const conn = this.conns.get(id);
+    return conn ? this.toConnectionDto(conn) : null;
+  }
+
+  private toConnectionDto(conn: ConnCtx): ConnectionDto {
+    return {
+      connectionId: conn.id,
+      startedAt: new Date(conn.startedAt).toISOString(),
+      endedAt: conn.endedAt ? new Date(conn.endedAt).toISOString() : null,
+      remoteAddress: conn.socket.remoteAddress ?? null,
+      remotePort: conn.socket.remotePort ?? null,
+      bytes: conn.recorder.bytes,
+      recordingPath: conn.recorder.filePath,
+      recordingUrl: `/api/recording?connection=${conn.id}`,
+      streams: [...conn.streams.values()].map((s) => ({
+        streamId: s.streamId,
+        deviceId: s.deviceId,
+        recordId: s.recordId,
+        state: s.state,
+        receivedBytes: s.received,
+        declaredLength: s.declaredLength,
+      })),
+    };
+  }
+
+  private handleConnectionQuery(url: URL, res: http.ServerResponse): void {
+    const idText = url.searchParams.get('connection') ?? '';
+    const id = Number(idText);
+    if (!Number.isInteger(id) || id < 1) {
+      this.sendJson(res, 400, { error: 'invalid-connection-id', connection: idText });
+      return;
+    }
+    const dto = this.connectionDto(id);
+    if (!dto) {
+      this.sendJson(res, 404, { error: 'connection-not-found', connectionId: id });
+      return;
+    }
+    this.sendJson(res, 200, dto);
+  }
+
+  /**
+   * Resolve a recording either by `?connection=<id>` or by the
+   * `?device=&record=` pair of a record carried on that connection.
+   */
+  private handleRecording(url: URL, res: http.ServerResponse): void {
+    const connParam = url.searchParams.get('connection');
+    if (connParam !== null && connParam !== '') {
+      const id = Number(connParam);
+      if (!Number.isInteger(id) || id < 1) {
+        this.sendJson(res, 400, { error: 'invalid-connection-id', connection: connParam });
+        return;
+      }
+      this.streamRecording(id, res);
+      return;
+    }
+
+    const device = url.searchParams.get('device') ?? '';
+    const record = url.searchParams.get('record') ?? '';
+    if (!isValidId(device) || !isValidId(record)) {
+      this.sendJson(res, 400, { error: 'invalid-id' });
+      return;
+    }
+    const rec = this.store.get(device, record);
+    if (!rec) {
+      this.sendJson(res, 404, { error: 'record-not-found', deviceId: device, recordId: record });
+      return;
+    }
+    if (rec.connectionId === undefined) {
+      this.sendJson(res, 404, { error: 'recording-not-available', deviceId: device, recordId: record });
+      return;
+    }
+    this.streamRecording(rec.connectionId, res);
+  }
+
+  private streamRecording(connectionId: number, res: http.ServerResponse): void {
+    const conn = this.conns.get(connectionId);
+    if (!conn) {
+      this.sendJson(res, 404, { error: 'connection-not-found', connectionId });
+      return;
+    }
+    const file = conn.recorder.filePath;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      this.sendJson(res, 404, { error: 'recording-missing', connectionId });
+      return;
+    }
+
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-length': stat.size,
+      'content-disposition': `inline; filename="conn-${connectionId}.bin"`,
+      'x-connection-id': String(connectionId),
+      'x-recording-bytes': String(stat.size),
+      'cache-control': 'no-store',
+    });
+
+    const stream = fs.createReadStream(file);
+    stream.on('error', (err) => {
+      this.log(`[http] recording stream error conn=${connectionId}: ${err.message}`);
+      res.destroy();
+    });
+    stream.pipe(res);
+  }
+
   private sendJson(res: http.ServerResponse, status: number, body: unknown): void {
     const text = JSON.stringify(body);
     res.writeHead(status, {
@@ -531,6 +770,19 @@ function toDto(r: RecordInfo): Record<string, unknown> {
   if (r.reason) dto.reason = r.reason;
   if (r.detail) dto.detail = r.detail;
   if (r.committedAt) dto.committedAt = new Date(r.committedAt).toISOString();
+  if (r.connectionId !== undefined) {
+    dto.connectionId = r.connectionId;
+    dto.recordingUrl = `/api/recording?connection=${r.connectionId}`;
+  }
+  if (r.streamId !== undefined) dto.streamId = r.streamId;
+  if (r.recordingPath) dto.recordingPath = r.recordingPath;
+  if (r.faultField) {
+    // Canonical structured location report plus convenience aliases for
+    // repair consoles / verifiers.
+    dto.faultField = r.faultField;
+    dto.field = r.faultField;
+    dto.fieldPositions = r.faultField.bytes;
+  }
   return dto;
 }
 

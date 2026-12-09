@@ -13,6 +13,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import type { FaultFieldInfo } from './validator';
 
 export type RecordStatus = 'receiving' | 'available' | 'failed';
 
@@ -31,6 +32,14 @@ export interface RecordInfo {
   committedAt?: number;
   /** Server-local path; never serialized to the HTTP API. */
   archivePath?: string;
+  /** TCP upload connection (connection recording id) that carried BEGIN. */
+  connectionId?: number;
+  /** Connection-local multiplexed stream id from the BEGIN/DATA/END frames. */
+  streamId?: number;
+  /** Server-local path of the raw connection recording. */
+  recordingPath?: string;
+  /** Precise body/connection byte locations of the failing header field. */
+  faultField?: FaultFieldInfo;
 }
 
 export function recordKey(deviceId: string, recordId: string): string {
@@ -102,11 +111,12 @@ export class ArchiveStore {
     delete rec.detail;
   }
 
-  fail(rec: RecordInfo, reason: string, detail: string): void {
+  fail(rec: RecordInfo, reason: string, detail: string, faultField?: FaultFieldInfo): void {
     if (rec.status === 'available') return; // never overwrite a committed record
     rec.status = 'failed';
     rec.reason = reason;
     rec.detail = detail;
+    if (faultField) rec.faultField = faultField;
     rec.updatedAt = Date.now();
   }
 

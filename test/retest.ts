@@ -11,6 +11,10 @@
  *   B  same-connection isolation: unknown marker, overrun, truncation,
  *      byte-at-a-time fragmentation, slow device stall, disconnect
  *   C  dedicated disconnect: pre-committed record stays downloadable
+ *   E  raw connection recording download/cross-check, per-byte field
+ *      positions in body+connection, immediate failure at the offending
+ *      field's last byte while the transport block is half sent, block-tail
+ *      re-send isolation and byte-exact follow-up downloads
  *   D  archive layout, registry counts, peak RSS <= 192 MiB, 80 s budget
  *
  * Every assertion prints one `PASS`/`FAIL` line as soon as it completes.
@@ -20,6 +24,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
+import * as net from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
@@ -36,6 +41,9 @@ import {
   FrameType,
   parseData,
   encodeData,
+  encodeBegin,
+  encodeEnd,
+  encodeHello,
   EntryMarker,
 } from '../src/protocol';
 import { EntryStreamValidator } from '../src/validator';
@@ -185,6 +193,81 @@ async function expectFailedDownload(device: string, record: string, checkId: str
     r.httpStatus === 404 && r.json?.error === 'record-failed' && r.json?.reason === reason,
     `http=${r.httpStatus} error=${r.json?.error} reason=${r.json?.reason ?? '-'}`,
   );
+}
+
+function sha256Buffer(b: Buffer): string {
+  return crypto.createHash('sha256').update(b).digest('hex');
+}
+
+/** Fetch an HTTP body as raw bytes (for connection-recording downloads). */
+async function fetchBytes(urlPath: string): Promise<{ status: number; bytes: Buffer; headers: Headers }> {
+  const url = urlPath.startsWith('http') ? urlPath : `${BASE}${urlPath}`;
+  const res = await fetch(url);
+  const ab = await res.arrayBuffer();
+  return { status: res.status, bytes: Buffer.from(ab), headers: res.headers };
+}
+
+function socketWrite(socket: net.Socket, buf: Buffer): Promise<void> {
+  return new Promise((resolve, reject) => {
+    socket.write(buf, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
+/**
+ * Poll a record with a fine interval and return as soon as it is failed.
+ * Used by the mid-block immediacy checks: the caller has sent only the
+ * bytes up to the offending field's last byte and has NOT sent the block
+ * tail yet, so a timeout here proves the server only fails after a full
+ * transport frame.
+ */
+async function waitForFailureFast(
+  device: string,
+  record: string,
+  timeoutMs = 5000,
+): Promise<{ json: any; delayMs: number; attempts: number }> {
+  const start = Date.now();
+  let attempts = 0;
+  let last: unknown = null;
+  while (Date.now() - start < timeoutMs) {
+    attempts += 1;
+    const q = await getRecord(device, record);
+    last = q;
+    if (q.status === 200 && q.json.status === 'failed') {
+      return { json: q.json, delayMs: Date.now() - start, attempts };
+    }
+    await sleep(10);
+  }
+  throw new Error(
+    `waitForFailureFast ${device}/${record} timed out before failure; last=${JSON.stringify(last)}`,
+  );
+}
+
+async function waitConnectionBytes(connectionId: number, expected: number, timeoutMs = 8000): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  let dto: any = null;
+  while (Date.now() < deadline) {
+    dto = await apiJson(`/api/connection?connection=${connectionId}`);
+    if (typeof dto?.bytes === 'number' && dto.bytes >= expected) return dto;
+    await sleep(50);
+  }
+  return dto;
+}
+
+/** A small fully valid DREC body with deterministic content for section E. */
+function craftedValidBody(deviceId: string, recordId: string, seed: number): Buffer {
+  const headerPayload = Buffer.from(
+    JSON.stringify({ format: 'drec-body-v1', deviceId, recordId, kind: 'e-section', seed }),
+    'utf8',
+  );
+  const blob = Buffer.alloc(2048, seed & 0xff);
+  const footer = Buffer.alloc(16);
+  footer.writeUInt32BE(0x44524543, 0); // 'DREC'
+  footer.writeUInt32BE(seed >>> 0, 4);
+  return Buffer.concat([
+    entryFrame(EntryMarker.RecordHeader, headerPayload),
+    entryFrame(EntryMarker.DiagBlob, blob),
+    entryFrame(EntryMarker.RecordFooter, footer),
+  ]);
 }
 
 /* ---------------- /proc memory sampling ---------------- */
@@ -635,6 +718,281 @@ async function runScenarioC(manifest: FixtureManifest): Promise<void> {
   await conn.close().catch(() => undefined);
 }
 
+/* ---------------- E: connection recording + field byte locations ---------------- */
+
+async function runScenarioE(): Promise<void> {
+  const conn = new UploadConnection(tcpPortGlobal);
+  await conn.ready();
+  const sock = conn.socket;
+
+  // Every byte this scenario writes goes through rw so wirePos is exactly
+  // the client-side byte position in the one shared connection recording.
+  let wirePos = 0;
+  const rw = async (b: Buffer): Promise<void> => {
+    await socketWrite(sock, b);
+    wirePos += b.length;
+  };
+
+  /* E-a: unknown marker — stop the DATA transport block right after the
+     marker u16's LAST byte (body offset 1); the frame is still ~half sent. */
+  const bodyMarker = entryFrame(0xbEEF, Buffer.alloc(8, 0x5a)); // 6 + 8 = 14 B
+  const sidMarker = 401;
+  await rw(encodeHello());
+  await rw(
+    encodeBegin({
+      streamId: sidMarker,
+      deviceId: 'dev-e-bad',
+      recordId: 'rec-marker-half',
+      declaredLength: bodyMarker.length,
+      sha256: Buffer.from(sha256Buffer(bodyMarker), 'hex'),
+    }),
+  );
+  const dataMarker = encodeData(sidMarker, bodyMarker);
+  const markerFrameStart = wirePos;
+  // Frame layout: u32 len [0..3], type [4], u32 streamId [5..8],
+  // body starts at [9]; marker hi/lo are raw indices 9/10.
+  await rw(dataMarker.subarray(0, 11)); // only through marker's last byte
+
+  const fm = await waitForFailureFast('dev-e-bad', 'rec-marker-half');
+  check(
+    'E1',
+    '未知标记最后一个字节到达时(当前传输块仅到一半、块尾未发)即可按设备/记录查到 failed',
+    fm.json.status === 'failed' &&
+      fm.json.reason === 'unknown-marker' &&
+      fm.delayMs < 2000,
+    `reason=${fm.json.reason} 首见延迟=${fm.delayMs}ms 轮询=${fm.attempts}`,
+  );
+
+  const ffM = fm.json.faultField;
+  const markerOffsetsOk =
+    !!ffM &&
+    ffM.code === 'unknown-marker' &&
+    ffM.field === 'marker' &&
+    ffM.fieldName === 'entry.marker' &&
+    ffM.value === 0xbeef &&
+    ffM.hex === 'beef' &&
+    ffM.byteLength === 2 &&
+    ffM.entryBodyOffset === 0 &&
+    ffM.fieldBodyOffset === 0 &&
+    Array.isArray(ffM.bytes) &&
+    ffM.bytes.length === 2 &&
+    ffM.bytes[0].index === 0 &&
+    ffM.bytes[0].value === 0xbe &&
+    ffM.bytes[0].hex === 'be' &&
+    ffM.bytes[0].bodyOffset === 0 &&
+    ffM.bytes[0].connectionOffset === markerFrameStart + 9 &&
+    ffM.bytes[1].index === 1 &&
+    ffM.bytes[1].value === 0xef &&
+    ffM.bytes[1].hex === 'ef' &&
+    ffM.bytes[1].bodyOffset === 1 &&
+    ffM.bytes[1].connectionOffset === markerFrameStart + 10;
+  check(
+    'E2',
+    '失败 DTO 给出未知标记各字节在记录正文与整条连接录制中的位置',
+    markerOffsetsOk &&
+      fm.json.connectionId > 0 &&
+      fm.json.streamId === sidMarker &&
+      typeof fm.json.recordingUrl === 'string' &&
+      /\/api\/recording\?connection=\d+$/.test(fm.json.recordingUrl) &&
+      Array.isArray(fm.json.fieldPositions) &&
+      fm.json.fieldPositions.length === 2 &&
+      fm.json.field?.field === 'marker' &&
+      fm.json.field?.hex === 'beef',
+    `conn=${fm.json.connectionId} stream=${fm.json.streamId} field=${JSON.stringify(ffM?.bytes?.map((b: any) => `${b.hex}@body${b.bodyOffset}/conn${b.connectionOffset}`))}`,
+  );
+  await expectFailedDownload('dev-e-bad', 'rec-marker-half', 'E3', 'unknown-marker');
+
+  // 补发块尾： complete the interrupted DATA frame, then END (the stream is
+  // failed, so both are drained/ignored without breaking framing).
+  await rw(dataMarker.subarray(11));
+  await rw(encodeEnd(sidMarker, bodyMarker.length));
+
+  /* E-b: out-of-bounds u32 length field — stop right after its last byte
+     (body offset 5 = raw frame index 14), again mid transport block. */
+  const bodyOver = Buffer.concat([
+    Buffer.from([0x00, EntryMarker.DiagBlob & 0xff, 0x00, 0x01, 0x00, 0x00]), // marker 0x0002, len 65536
+    Buffer.alloc(32, 0x77),
+  ]); // 38 bytes total; declared length is this small body
+  const sidOver = 402;
+  await rw(
+    encodeBegin({
+      streamId: sidOver,
+      deviceId: 'dev-e-over',
+      recordId: 'rec-length-half',
+      declaredLength: bodyOver.length,
+      sha256: Buffer.from(sha256Buffer(bodyOver), 'hex'),
+    }),
+  );
+  const dataOver = encodeData(sidOver, bodyOver);
+  const overFrameStart = wirePos;
+  // Length field body offsets 2..5 -> raw indices 11..14; send [0,15).
+  await rw(dataOver.subarray(0, 15));
+
+  const fo = await waitForFailureFast('dev-e-over', 'rec-length-half');
+  const ffO = fo.json.faultField;
+  const expectedLenBytes = [0x00, 0x01, 0x00, 0x00];
+  const lenOffsetsOk =
+    fo.json.status === 'failed' &&
+    fo.json.reason === 'entry-beyond-end' &&
+    fo.delayMs < 2000 &&
+    !!ffO &&
+    ffO.field === 'payloadLength' &&
+    ffO.fieldName === 'entry.payloadLength' &&
+    ffO.value === 0x00010000 &&
+    ffO.hex === '00010000' &&
+    ffO.byteLength === 4 &&
+    ffO.fieldBodyOffset === 2 &&
+    ffO.entryBodyOffset === 0 &&
+    ffO.payloadLength === 65536 &&
+    ffO.entryEnd === 65542 &&
+    Array.isArray(ffO.bytes) &&
+    ffO.bytes.length === 4 &&
+    ffO.bytes.every(
+      (b: any, i: number) =>
+        b.index === i &&
+        b.value === expectedLenBytes[i] &&
+        b.hex === expectedLenBytes[i].toString(16).padStart(2, '0') &&
+        b.bodyOffset === 2 + i &&
+        b.connectionOffset === overFrameStart + 11 + i,
+    );
+  check(
+    'E4',
+    '越界长度字段最后一个字节到达时(半块)即可查到 failed(entry-beyond-end) 且定位 4 个长度字节',
+    lenOffsetsOk,
+    `reason=${fo.json.reason} delay=${fo.delayMs}ms bytes=${JSON.stringify(ffO?.bytes?.map((b: any) => `${b.hex}@body${b.bodyOffset}/conn${b.connectionOffset}`))}`,
+  );
+  await expectFailedDownload('dev-e-over', 'rec-length-half', 'E5', 'entry-beyond-end');
+
+  // 补发该越界记录所在块的块尾 + END。
+  await rw(dataOver.subarray(15));
+  await rw(encodeEnd(sidOver, bodyOver.length));
+
+  /* E-c: after the block tails are re-sent, upload one unrelated valid
+     record and the errored device's own later valid record on the SAME
+     connection (body split across three DATA frames). */
+  const goodOther = craftedValidBody('dev-e-ok', 'rec-other-good', 0x11);
+  const goodAfter = craftedValidBody('dev-e-bad', 'rec-good-after-tail', 0x22);
+  const uploadCrafted = async (sid: number, device: string, record: string, body: Buffer): Promise<void> => {
+    await rw(
+      encodeBegin({
+        streamId: sid,
+        deviceId: device,
+        recordId: record,
+        declaredLength: body.length,
+        sha256: Buffer.from(sha256Buffer(body), 'hex'),
+      }),
+    );
+    const c1 = Math.floor(body.length / 3);
+    const c2 = Math.floor((2 * body.length) / 3);
+    await rw(encodeData(sid, body.subarray(0, c1)));
+    await rw(encodeData(sid, body.subarray(c1, c2)));
+    await rw(encodeData(sid, body.subarray(c2)));
+    await rw(encodeEnd(sid, body.length));
+  };
+  await uploadCrafted(403, 'dev-e-ok', 'rec-other-good', goodOther);
+  await uploadCrafted(404, 'dev-e-bad', 'rec-good-after-tail', goodAfter);
+
+  const go = await waitStatus('dev-e-ok', 'rec-other-good', AVAILABLE, 20_000);
+  check('E6', '块尾补发后同连接的其他有效记录 dev-e-ok/rec-other-good 正常 available', go.status === 'available', `${go.status}/${go.reason ?? ''}`);
+  const ga = await waitStatus('dev-e-bad', 'rec-good-after-tail', AVAILABLE, 20_000);
+  check('E7', '出错设备 dev-e-bad 在同连接上的后续有效记录 rec-good-after-tail 正常 available', ga.status === 'available', `${ga.status}/${ga.reason ?? ''}`);
+
+  const dlOther = await downloadToFile(
+    'dev-e-ok',
+    'rec-other-good',
+    path.join(DL_DIR, 'E-dev-e-ok__rec-other-good.bin'),
+  );
+  check(
+    'E8',
+    '其他有效记录下载字节与发送正文逐字节一致 (sha256+长度)',
+    dlOther.httpStatus === 200 && dlOther.size === goodOther.length && dlOther.sha256 === sha256Buffer(goodOther),
+    `http=${dlOther.httpStatus} bytes=${dlOther.size}/${goodOther.length} sha=${(dlOther.sha256 ?? '').slice(0, 24)}…`,
+  );
+
+  const dlAfter = await downloadToFile(
+    'dev-e-bad',
+    'rec-good-after-tail',
+    path.join(DL_DIR, 'E-dev-e-bad__rec-good-after-tail.bin'),
+  );
+  check(
+    'E9',
+    '出错设备后续有效记录下载字节与发送正文逐字节一致 (sha256+长度)',
+    dlAfter.httpStatus === 200 && dlAfter.size === goodAfter.length && dlAfter.sha256 === sha256Buffer(goodAfter),
+    `http=${dlAfter.httpStatus} bytes=${dlAfter.size}/${goodAfter.length} sha=${(dlAfter.sha256 ?? '').slice(0, 24)}…`,
+  );
+
+  /* E-d: the connection recording is a downloadable raw byte stream and the
+     DTO offsets let the technician verify every fault byte in it. */
+  const connectionId = fm.json.connectionId as number;
+  await conn.close();
+  const meta = await waitConnectionBytes(connectionId, wirePos);
+  const list = await apiJson('/api/connections');
+  const listConn = Array.isArray(list.connections)
+    ? list.connections.find((c: any) => c.connectionId === connectionId)
+    : undefined;
+  check(
+    'E10',
+    '/api/connections 列出该连接及其 4 条流 (2 失败 / 2 已提交) 与录制字节数',
+    !!listConn &&
+      listConn.bytes === wirePos &&
+      Array.isArray(listConn.streams) &&
+      listConn.streams.length === 4 &&
+      listConn.streams.some((s: any) => s.streamId === 401 && s.deviceId === 'dev-e-bad' && s.recordId === 'rec-marker-half' && s.state === 'failed') &&
+      listConn.streams.some((s: any) => s.streamId === 402 && s.deviceId === 'dev-e-over' && s.recordId === 'rec-length-half' && s.state === 'failed') &&
+      listConn.streams.some((s: any) => s.streamId === 403 && s.state === 'committed') &&
+      listConn.streams.some((s: any) => s.streamId === 404 && s.state === 'committed'),
+    `meta.bytes=${meta?.bytes} wirePos=${wirePos} streams=${JSON.stringify(listConn?.streams?.map((s: any) => `${s.streamId}:${s.state}`))}`,
+  );
+
+  const one = await apiJson(`/api/connection?connection=${connectionId}`);
+  const onePath = await fetchBytes(`${BASE}/api/connections/${connectionId}`);
+  check(
+    'E11',
+    '/api/connection?connection= 与 /api/connections/<id> 均返回该连接录制元数据',
+    one?.connectionId === connectionId && one?.bytes === wirePos && onePath.status === 200,
+    `query.bytes=${one?.bytes} pathStatus=${onePath.status}`,
+  );
+
+  const recRes = await fetchBytes(`/api/recording?connection=${connectionId}`);
+  const recording = recRes.bytes;
+  check(
+    'E12',
+    '连接录制可经 HTTP 原样下载，长度等于客户端在整条连接上写入的字节数',
+    recRes.status === 200 &&
+      recRes.headers.get('content-type')?.includes('application/octet-stream') === true &&
+      Number(recRes.headers.get('content-length')) === wirePos &&
+      recording.length === wirePos,
+    `http=${recRes.status} len=${recording.length} wirePos=${wirePos}`,
+  );
+
+  const allFaultBytes: Array<{ connectionOffset: number | null; value: number }> = [
+    ...(ffM.bytes as any[]),
+    ...(ffO.bytes as any[]),
+  ];
+  const bytesHit = allFaultBytes.every(
+    (b) => typeof b.connectionOffset === 'number' && recording[b.connectionOffset] === b.value,
+  );
+  const markerSlice = recording.subarray(markerFrameStart + 9, markerFrameStart + 11).toString('hex');
+  const lengthSlice = recording.subarray(overFrameStart + 11, overFrameStart + 15).toString('hex');
+  check(
+    'E13',
+    '按查询 DTO 报告的连接偏移从录制中逐字节核对: 标记=beef、长度=00010000 全部命中',
+    bytesHit && markerSlice === 'beef' && lengthSlice === '00010000',
+    `markerSlice=${markerSlice} lengthSlice=${lengthSlice} checked=${allFaultBytes.length}B`,
+  );
+
+  const recByRecord = await fetchBytes('/api/recording?device=dev-e-bad&record=rec-marker-half');
+  check(
+    'E14',
+    '可按 设备+记录 直接取到坏件所在整条连接的录制且与按连接号下载一致',
+    recByRecord.status === 200 && recByRecord.bytes.equals(recording),
+    `http=${recByRecord.status} same=${recByRecord.bytes.equals(recording)}`,
+  );
+
+  const recMissing = await fetchBytes('/api/recording?connection=999999');
+  check('E15', '查询不存在的连接录制返回 404 JSON', recMissing.status === 404, `status=${recMissing.status}`);
+}
+
 /* ---------------- main ---------------- */
 
 async function main(): Promise<number> {
@@ -685,7 +1043,10 @@ async function main(): Promise<number> {
     await runSection('A', '三台设备 × 80 MiB 同连接交错上传', () => runScenarioA(manifest));
     await runSection('B', '同连接失败隔离 / 截断 / 越界 / 未知标记 / 慢设备 / 断开', () => runScenarioB(manifest));
     await runSection('C', '独立连接断开场景', () => runScenarioC(manifest));
+    await runSection('E', '连接录制 / 字段字节定位 / 半块即时失败 / 块尾补发', () => runScenarioE());
 
+    // Peak RSS is sampled through the LAST download of the whole run, which
+    // happens inside section E's byte-exact follow-up downloads.
     mem = sampler.stop();
     sampler = null;
 
@@ -700,8 +1061,8 @@ async function main(): Promise<number> {
       const metas = allFiles.filter((f) => f.endsWith('.meta.json'));
       check(
         'D1',
-        '归档目录恰有 7 份可用正文与 7 份元数据 (5 份失败正文未落盘)',
-        drecs.length === 7 && metas.length === 7,
+        '归档目录恰有 9 份可用正文与 9 份元数据 (7 份失败正文未落盘)',
+        drecs.length === 9 && metas.length === 9,
         `drec=${drecs.length} meta=${metas.length}`,
       );
 
@@ -721,8 +1082,8 @@ async function main(): Promise<number> {
 
       check(
         'D4',
-        '查询统计计数正确: 7 available / 5 failed / 0 receiving',
-        stats.counts?.available === 7 && stats.counts?.failed === 5 && stats.counts?.receiving === 0,
+        '查询统计计数正确: 9 available / 7 failed / 0 receiving',
+        stats.counts?.available === 9 && stats.counts?.failed === 7 && stats.counts?.receiving === 0,
         JSON.stringify(stats.counts),
       );
 
