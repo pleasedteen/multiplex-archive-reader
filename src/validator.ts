@@ -6,6 +6,14 @@
  * when a TCP read ends in the middle of a transport frame OR in the middle of
  * an entry header/payload. Memory use per active record is O(1).
  *
+ * Sequential uploads feed bytes through `feed()` as they arrive. Positional
+ * (out-of-order) uploads cannot be validated incrementally because the byte
+ * order on the wire differs from the body order; instead, once coverage is
+ * complete at END time, `validateBodyFile()` re-reads the spool file from
+ * offset zero in fixed small slices through the same state machine, hashes
+ * the stream alongside, and returns the structural error (if any) and the
+ * digest — still with O(1) extra memory.
+ *
  * Failure codes (reported per device/record through the query API):
  *   unknown-marker      an entry marker is not in KNOWN_MARKERS
  *   entry-beyond-end    an entry's header+payload would pass declaredLength
@@ -13,6 +21,8 @@
  *   empty-record        the body contains zero entries
  */
 
+import * as fs from 'node:fs';
+import * as crypto from 'node:crypto';
 import { KNOWN_MARKERS } from './protocol';
 
 export interface ValidationError {
@@ -121,4 +131,45 @@ export class EntryStreamValidator {
   private fail(code: string, message: string): void {
     this.error = { code, message };
   }
+}
+
+/**
+ * Final validation for positional uploads: read the fully covered spool file
+ * from offset zero in fixed-size slices (64 KiB) and drive a fresh
+ * EntryStreamValidator plus a SHA-256 hasher. Bounds the extra memory at one
+ * slice regardless of the record size. The caller guarantees the file is
+ * exactly `declaredLength` bytes and every byte was covered.
+ */
+export function validateBodyFile(
+  fd: number,
+  declaredLength: number,
+): { error: ValidationError | null; sha256: Buffer } {
+  const validator = new EntryStreamValidator(declaredLength);
+  const hasher = crypto.createHash('sha256');
+  const READ_SIZE = 64 * 1024;
+  const buf = Buffer.allocUnsafe(READ_SIZE);
+  let offset = 0;
+
+  while (offset < declaredLength) {
+    const want = Math.min(READ_SIZE, declaredLength - offset);
+    const n = fs.readSync(fd, buf, 0, want, offset);
+    if (n <= 0) {
+      return {
+        error: {
+          code: 'length-mismatch',
+          message: `spool read returned ${n} at offset ${offset}, declared ${declaredLength}`,
+        },
+        sha256: hasher.digest(),
+      };
+    }
+    const slice = n === buf.length ? buf : buf.subarray(0, n);
+    hasher.update(slice);
+    validator.feed(slice);
+    if (validator.error) {
+      return { error: validator.error, sha256: hasher.digest() };
+    }
+    offset += n;
+  }
+
+  return { error: validator.finalize(), sha256: hasher.digest() };
 }

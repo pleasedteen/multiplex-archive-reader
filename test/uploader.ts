@@ -16,6 +16,7 @@ import * as fs from 'node:fs';
 import {
   encodeBegin,
   encodeData,
+  encodePositionalData,
   encodeEnd,
   encodeHello,
 } from '../src/protocol';
@@ -101,7 +102,7 @@ export class UploadConnection {
     await this.writeChaos(encodeHello(), chaos);
   }
 
-  async sendBegin(spec: RunSpec, chaos: ChaosRange): Promise<void> {
+  async sendBegin(spec: { streamId: number; deviceId: string; recordId: string; size: number; sha256: string }, chaos: ChaosRange): Promise<void> {
     const frame = encodeBegin({
       streamId: spec.streamId,
       deviceId: spec.deviceId,
@@ -116,7 +117,17 @@ export class UploadConnection {
     await this.writeChaos(encodeData(streamId, chunk), chaos);
   }
 
-  async sendEnd(streamId: number, endOffset: number, chaos: ChaosRange): Promise<void> {
+  /** Positional DATA frame: write `chunk` at explicit body `offset`. */
+  async sendPositionalData(
+    streamId: number,
+    offset: number,
+    chunk: Buffer,
+    chaos: ChaosRange,
+  ): Promise<void> {
+    await this.writeChaos(encodePositionalData(streamId, offset, chunk), chaos);
+  }
+
+  async sendEnd(streamId: number, endOffset: number, chaos: ChaosRange = [1, 4096]): Promise<void> {
     await this.writeChaos(encodeEnd(streamId, endOffset), chaos);
   }
 

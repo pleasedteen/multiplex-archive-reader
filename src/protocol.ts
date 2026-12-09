@@ -18,13 +18,17 @@
  *   BEGIN  0x10  u32 streamId, u16 devLen, deviceId(utf8),
  *                u16 recLen, recordId(utf8), u64be declaredBodyLength,
  *                u8 digestLen(=32), sha256(body)
- *   DATA   0x20  u32 streamId + raw record body bytes (any slice)
+ *   DATA   0x20  u32 streamId + raw record body bytes (sequential append)
+ *   PDATA  0x21  u32 streamId + u64be bodyOffset + raw body slice written at
+ *                an explicit offset (out-of-order / retransmission capable)
  *   END    0x30  u32 streamId + u64be endOffset (total body bytes sent)
  *   ABORT  0x40  u32 streamId + u8 reasonCode
  *
  * streamId is unique per TCP connection and maps a frame to exactly one
  * (deviceId, recordId) record. Body bytes of different streams may be
- * interleaved frame-by-frame in any order.
+ * interleaved frame-by-frame in any order. DATA frames append at the stream's
+ * sequential cursor; PDATA frames target an explicit body offset and may
+ * arrive in any order, overlap earlier writes or resend identical bytes.
  */
 
 export const PROTOCOL_VERSION = 1;
@@ -46,6 +50,7 @@ export enum FrameType {
   Hello = 0x01,
   Begin = 0x10,
   Data = 0x20,
+  PositionalData = 0x21,
   End = 0x30,
   Abort = 0x40,
 }
@@ -145,6 +150,18 @@ export function encodeData(streamId: number, chunk: Buffer): Buffer {
   payload.writeUInt32BE(streamId >>> 0, 0);
   chunk.copy(payload, 4);
   return encodeFrame(FrameType.Data, payload);
+}
+
+/**
+ * Positional DATA: the slice is written into the record body at `offset`.
+ * Payload layout: u32 streamId | u64be bodyOffset | body slice bytes.
+ */
+export function encodePositionalData(streamId: number, offset: number, chunk: Buffer): Buffer {
+  const payload = Buffer.alloc(12 + chunk.length);
+  payload.writeUInt32BE(streamId >>> 0, 0);
+  payload.writeBigUInt64BE(BigInt(offset), 4);
+  chunk.copy(payload, 12);
+  return encodeFrame(FrameType.PositionalData, payload);
 }
 
 export function encodeEnd(streamId: number, endOffset: number): Buffer {
@@ -269,6 +286,22 @@ export interface DataPayload {
 export function parseData(p: Buffer): DataPayload {
   if (p.length < 4) throw new ProtocolError('truncated DATA payload');
   return { streamId: p.readUInt32BE(0), chunk: p.subarray(4) };
+}
+
+export interface PositionalDataPayload {
+  streamId: number;
+  offset: number;
+  chunk: Buffer;
+}
+
+export function parsePositionalData(p: Buffer): PositionalDataPayload {
+  if (p.length < 12) throw new ProtocolError('truncated PDATA payload');
+  const streamId = p.readUInt32BE(0);
+  const offset = Number(p.readBigUInt64BE(4));
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new ProtocolError(`illegal PDATA body offset ${offset}`);
+  }
+  return { streamId, offset, chunk: p.subarray(12) };
 }
 
 export interface EndPayload {

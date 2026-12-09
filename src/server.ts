@@ -29,11 +29,13 @@ import {
   isValidId,
   parseBegin,
   parseData,
+  parsePositionalData,
   parseEnd,
   parseAbort,
   type DecodedFrame,
 } from './protocol';
-import { EntryStreamValidator } from './validator';
+import { EntryStreamValidator, validateBodyFile } from './validator';
+import { CoverageTracker, type Overlap } from './coverage';
 import { ArchiveStore, type RecordInfo } from './store';
 
 interface StreamCtx {
@@ -46,10 +48,21 @@ interface StreamCtx {
   fd: number;
   spoolPath: string;
   archivePath: string;
+  /** Incremental hasher for the pure-sequential (legacy DATA-only) fast path. */
   hasher: crypto.Hash;
+  /** Incremental entry validator for the pure-sequential fast path. */
   validator: EntryStreamValidator;
+  /** Bytes accepted so far (sequential cursor / covered-byte progress). */
   received: number;
-  filePos: number;
+  /** Sequential append cursor used by legacy DATA frames. */
+  seqCursor: number;
+  /**
+   * False while only legacy sequential DATA frames have been seen. The first
+   * positional PDATA frame flips the stream into positional mode, after which
+   * structure/digest validation happens by re-reading the spool at END.
+   */
+  positional: boolean;
+  coverage: CoverageTracker | null;
   state: 'active' | 'failed' | 'committed';
 }
 
@@ -75,6 +88,8 @@ export class ArchiveServer {
   private tcpServer: net.Server | null = null;
   private httpServer: http.Server | null = null;
   private connSeq = 0;
+  /** Reused scratch buffer for overlap conflict checks (bounds RSS). */
+  private readonly compareBuf = Buffer.allocUnsafe(64 * 1024);
   private readonly log: (line: string) => void;
 
   constructor(private readonly opts: ServerOptions) {
@@ -183,6 +198,9 @@ export class ArchiveServer {
       case FrameType.Data:
         this.onData(conn, frame.payload);
         return;
+      case FrameType.PositionalData:
+        this.onPositionalData(conn, frame.payload);
+        return;
       case FrameType.End:
         this.onEnd(conn, frame.payload);
         return;
@@ -218,7 +236,9 @@ export class ArchiveServer {
     const archivePath = this.store.archivePathFor(msg.deviceId, msg.recordId);
     let fd: number;
     try {
-      fd = fs.openSync(spoolPath, 'w');
+      // w+ so positional streams can re-read the assembled spool at END while
+      // both modes keep positional writes via explicit offsets.
+      fd = fs.openSync(spoolPath, 'w+');
     } catch (err) {
       this.store.fail(rec, 'spool-open-error', (err as Error).message);
       throw new ProtocolError(`cannot open spool ${spoolPath}: ${(err as Error).message}`);
@@ -237,7 +257,9 @@ export class ArchiveServer {
       hasher: crypto.createHash('sha256'),
       validator: new EntryStreamValidator(msg.declaredLength),
       received: 0,
-      filePos: 0,
+      seqCursor: 0,
+      positional: false,
+      coverage: null,
       state: 'active',
     };
     conn.streams.set(msg.streamId, ctx);
@@ -259,21 +281,162 @@ export class ArchiveServer {
     if (ctx.state !== 'active') return;
     if (chunk.length === 0) return;
 
+    // Legacy sequential DATA frames always append at the stream cursor.
+    // While the stream has not switched to positional mode this keeps the
+    // original zero-reread streaming fast path (incremental hash + entry
+    // validation); after a PDATA frame the same bytes go through the
+    // coverage-tracked positional write at the current cursor.
+    if (!ctx.positional) {
+      const end = ctx.seqCursor + chunk.length;
+      if (end > ctx.declaredLength) {
+        this.failStream(
+          ctx,
+          'data-beyond-end',
+          `sequential DATA would write ${end} bytes past declared length ${ctx.declaredLength} ` +
+            `for ${ctx.deviceId}/${ctx.recordId}`,
+        );
+        return;
+      }
+      try {
+        fs.writeSync(ctx.fd, chunk, 0, chunk.length, ctx.seqCursor);
+      } catch (err) {
+        this.failStream(ctx, 'spool-write-error', (err as Error).message);
+        return;
+      }
+      ctx.seqCursor = end;
+      ctx.hasher.update(chunk);
+      ctx.received = end;
+      this.store.touchProgress(ctx.rec, ctx.received);
+
+      ctx.validator.feed(chunk);
+      if (ctx.validator.error) {
+        this.failStream(ctx, ctx.validator.error.code, ctx.validator.error.message);
+      }
+      return;
+    }
+
+    this.writeAt(ctx, ctx.seqCursor, chunk, 'DATA');
+    if (ctx.state === 'active') ctx.seqCursor += chunk.length;
+  }
+
+  private onPositionalData(conn: ConnCtx, payload: Buffer): void {
+    const { streamId, offset, chunk } = parsePositionalData(payload);
+    const ctx = conn.streams.get(streamId);
+    if (!ctx) throw new ProtocolError(`PDATA frame for unknown streamId ${streamId}`);
+    if (ctx.state !== 'active') return;
+    if (chunk.length === 0) return;
+
+    if (!ctx.positional) {
+      // First positional write: switch modes. The bytes already appended by
+      // legacy DATA frames occupy [0, seqCursor) and seed coverage.
+      ctx.positional = true;
+      ctx.coverage = new CoverageTracker(ctx.declaredLength);
+      if (ctx.seqCursor > 0) {
+        ctx.coverage.add(0, ctx.seqCursor);
+      }
+    }
+    this.writeAt(ctx, offset, chunk, 'PDATA');
+  }
+
+  /**
+   * Positional write shared by PDATA frames and DATA frames after the stream
+   * switched to positional mode. Detects overlap conflicts against the spool
+   * BEFORE overwriting anything: even one differing byte fails the record
+   * immediately (queryable while the uploader keeps sending), while identical
+   * retransmissions are accepted and never inflate progress.
+   */
+  private writeAt(ctx: StreamCtx, offset: number, chunk: Buffer, frameName: string): void {
+    const coverage = ctx.coverage;
+    if (!coverage) {
+      this.failStream(ctx, 'internal-error', `positional write without coverage tracker`);
+      return;
+    }
+    if (offset < 0 || offset + chunk.length > ctx.declaredLength) {
+      this.failStream(
+        ctx,
+        'data-beyond-end',
+        `${frameName} write [${offset}, ${offset + chunk.length}) exceeds declared body length ` +
+          `${ctx.declaredLength} for ${ctx.deviceId}/${ctx.recordId}`,
+      );
+      return;
+    }
+
+    const result = coverage.add(offset, chunk.length);
+    let conflict: { diffOffset: number; expected: number; actual: number } | null;
     try {
-      fs.writeSync(ctx.fd, chunk, 0, chunk.length, ctx.filePos);
+      conflict = this.findConflictingByte(ctx, chunk, result.overlaps);
+    } catch (err) {
+      this.failStream(ctx, 'spool-read-error', (err as Error).message);
+      return;
+    }
+    if (conflict !== null) {
+      const { diffOffset, expected, actual } = conflict;
+      this.failStream(
+        ctx,
+        'content-conflict',
+        `overlapping retransmission disagrees at body offset ${diffOffset}: stored byte 0x${expected
+          .toString(16)
+          .padStart(2, '0')} but retransmitted byte 0x${actual
+          .toString(16)
+          .padStart(2, '0')} (frame ${frameName}, write offset ${offset}) for ${ctx.deviceId}/${ctx.recordId}`,
+      );
+      return;
+    }
+
+    try {
+      fs.writeSync(ctx.fd, chunk, 0, chunk.length, offset);
     } catch (err) {
       this.failStream(ctx, 'spool-write-error', (err as Error).message);
       return;
     }
-    ctx.filePos += chunk.length;
-    ctx.hasher.update(chunk);
-    ctx.received += chunk.length;
+    ctx.received = coverage.coveredBytes;
     this.store.touchProgress(ctx.rec, ctx.received);
+  }
 
-    ctx.validator.feed(chunk);
-    if (ctx.validator.error) {
-      this.failStream(ctx, ctx.validator.error.code, ctx.validator.error.message);
+  /**
+   * Compare every overlapping sub-range of an incoming write against the
+   * bytes already spooled. Uses one fixed scratch buffer so overlap checking
+   * never grows with record or frame size.
+   */
+  private findConflictingByte(
+    ctx: StreamCtx,
+    chunk: Buffer,
+    overlaps: Overlap[],
+  ): { diffOffset: number; expected: number; actual: number } | null {
+    for (const ov of overlaps) {
+      let remaining = ov.length;
+      let rel = ov.writeRel;
+      let fileOff = ov.fileStart;
+      while (remaining > 0) {
+        const n = Math.min(remaining, this.compareBuf.length);
+        let read = 0;
+        while (read < n) {
+          const got = fs.readSync(ctx.fd, this.compareBuf, read, n - read, fileOff + read);
+          if (got <= 0) {
+            // The coverage tracker claims these bytes are spooled; an
+            // unreadable spool is a storage fault, not a content conflict.
+            throw new Error(
+              `short spool read at offset ${fileOff + read} while checking overlap for ` +
+                `${ctx.deviceId}/${ctx.recordId}`,
+            );
+          }
+          read += got;
+        }
+        for (let i = 0; i < n; i += 1) {
+          if (this.compareBuf[i] !== chunk[rel + i]) {
+            return {
+              diffOffset: fileOff + i,
+              expected: this.compareBuf[i],
+              actual: chunk[rel + i],
+            };
+          }
+        }
+        rel += n;
+        fileOff += n;
+        remaining -= n;
+      }
     }
+    return null;
   }
 
   private onEnd(conn: ConnCtx, payload: Buffer): void {
@@ -282,30 +445,74 @@ export class ArchiveServer {
     if (!ctx) throw new ProtocolError(`END frame for unknown streamId ${streamId}`);
     if (ctx.state !== 'active') return;
 
-    if (endOffset !== ctx.received) {
+    if (!ctx.positional) {
+      if (endOffset !== ctx.received) {
+        this.failStream(
+          ctx,
+          'length-mismatch',
+          `END endOffset=${endOffset} but ${ctx.received} body bytes were received for ${ctx.deviceId}/${ctx.recordId}`,
+        );
+        return;
+      }
+      if (ctx.received !== ctx.declaredLength) {
+        this.failStream(
+          ctx,
+          'length-mismatch',
+          `received ${ctx.received} bytes but BEGIN declared ${ctx.declaredLength} for ${ctx.deviceId}/${ctx.recordId}`,
+        );
+        return;
+      }
+
+      const structuralError = ctx.validator.finalize();
+      if (structuralError) {
+        this.failStream(ctx, structuralError.code, structuralError.message);
+        return;
+      }
+
+      const actualDigest = ctx.hasher.digest();
+      if (!crypto.timingSafeEqual(actualDigest, ctx.expectedSha256)) {
+        this.failStream(
+          ctx,
+          'checksum-mismatch',
+          `sha256 mismatch for ${ctx.deviceId}/${ctx.recordId}: expected ${ctx.expectedSha256.toString('hex')} ` +
+            `actual ${actualDigest.toString('hex')}`,
+        );
+        return;
+      }
+
+      this.commitStream(ctx, actualDigest.toString('hex'));
+      return;
+    }
+
+    // Positional stream: END must name the declared body length and every
+    // declared byte must have been covered at least once.
+    const coverage = ctx.coverage!;
+    if (endOffset !== ctx.declaredLength) {
       this.failStream(
         ctx,
         'length-mismatch',
-        `END endOffset=${endOffset} but ${ctx.received} body bytes were received for ${ctx.deviceId}/${ctx.recordId}`,
+        `END endOffset=${endOffset} disagrees with declared length ${ctx.declaredLength} ` +
+          `for ${ctx.deviceId}/${ctx.recordId}`,
       );
       return;
     }
-    if (ctx.received !== ctx.declaredLength) {
+    if (!coverage.isComplete) {
       this.failStream(
         ctx,
-        'length-mismatch',
-        `received ${ctx.received} bytes but BEGIN declared ${ctx.declaredLength} for ${ctx.deviceId}/${ctx.recordId}`,
+        'coverage-gap',
+        `upload ended with uncovered body bytes: covered ${coverage.coveredBytes}/${ctx.declaredLength} ` +
+          `for ${ctx.deviceId}/${ctx.recordId}`,
       );
       return;
     }
 
-    const structuralError = ctx.validator.finalize();
+    // Re-read the assembled spool once: entry structure and digest in O(1)
+    // extra memory. A malformed reassembly never reaches the archive.
+    const { error: structuralError, sha256: actualDigest } = validateBodyFile(ctx.fd, ctx.declaredLength);
     if (structuralError) {
       this.failStream(ctx, structuralError.code, structuralError.message);
       return;
     }
-
-    const actualDigest = ctx.hasher.digest();
     if (!crypto.timingSafeEqual(actualDigest, ctx.expectedSha256)) {
       this.failStream(
         ctx,
@@ -340,6 +547,8 @@ export class ArchiveServer {
         `[record] AVAILABLE ${ctx.deviceId}/${ctx.recordId} bytes=${ctx.received} sha256=${sha256Hex.slice(0, 16)}…`,
       );
     } catch (err) {
+      // The fd is already closed and the spool may have been renamed, so
+      // failStream's unlink is a best-effort no-op; mark the registry failed.
       this.failStream(ctx, 'commit-error', (err as Error).stack ?? (err as Error).message);
     }
   }
