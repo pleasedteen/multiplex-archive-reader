@@ -18,6 +18,7 @@ import {
   encodeData,
   encodeEnd,
   encodeHello,
+  FrameType,
 } from '../src/protocol';
 import type { FixtureEntry } from './fixtures';
 
@@ -114,6 +115,75 @@ export class UploadConnection {
 
   async sendData(streamId: number, chunk: Buffer, chaos: ChaosRange): Promise<void> {
     await this.writeChaos(encodeData(streamId, chunk), chaos);
+  }
+
+  /**
+   * Start ONE DATA frame whose payload carries `bodyLength` body bytes but
+   * write only the first `sendBody` of them, leaving the frame unfinished on
+   * the wire (no TYPE change, no END yet). Models a controller stalled part
+   * way through a large transport block. Call {@link finishPartialDataFrame}
+   * later on the same connection to deliver the rest and complete the frame.
+   */
+  async sendPartialDataFrame(
+    streamId: number,
+    file: string,
+    bodyLength: number,
+    sendBody: number,
+  ): Promise<void> {
+    const payloadLength = 4 + bodyLength;
+    if (payloadLength < 1 || payloadLength + 1 > 4 * 1024 * 1024) {
+      throw new Error(`partial DATA frame too large: payload=${payloadLength}`);
+    }
+    const header = Buffer.alloc(5);
+    header.writeUInt32BE(payloadLength + 1, 0); // frameLen = type + payload
+    header.writeUInt8(FrameType.Data, 4);
+    const sid = Buffer.alloc(4);
+    sid.writeUInt32BE(streamId >>> 0, 0);
+    await this.writeAll(Buffer.concat([header, sid]));
+    await this.appendPartialDataFrame(file, 0, sendBody);
+  }
+
+  /** Write `sendBody` more body bytes of the currently open partial frame. */
+  async appendPartialDataFrame(file: string, offset: number, sendBody: number): Promise<void> {
+    // Fixed slices so a near-4 MiB block never sits in the harness as one
+    // giant allocation; one read fd per call, closed here.
+    const fd = fs.openSync(file, 'r');
+    try {
+      let sent = 0;
+      let pos = offset;
+      while (sent < sendBody) {
+        const n = Math.min(256 * 1024, sendBody - sent);
+        const buf = Buffer.allocUnsafe(n);
+        const got = fs.readSync(fd, buf, 0, n, pos);
+        if (got !== n) throw new Error(`short read on ${file}`);
+        await this.writeAll(buf);
+        sent += n;
+        pos += n;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /**
+   * Deliver the remaining body bytes of a partial DATA frame: the tail from
+   * `offset` to `offset + totalBody - alreadySent`, then the END frame. After
+   * this the frame is complete and the record is closed.
+   */
+  async finishPartialDataFrame(
+    streamId: number,
+    file: string,
+    totalBody: number,
+    alreadySent: number,
+    chaos: ChaosRange,
+  ): Promise<void> {
+    const rest = totalBody - alreadySent;
+    if (rest > 0) await this.appendPartialDataFrame(file, alreadySent, rest);
+    await this.sendEnd(streamId, totalBody, chaos);
+  }
+
+  async writeAll(buf: Buffer): Promise<void> {
+    await this.writeChaos(buf, [buf.length, buf.length]);
   }
 
   async sendEnd(streamId: number, endOffset: number, chaos: ChaosRange): Promise<void> {

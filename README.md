@@ -52,6 +52,17 @@ Entry      := u16BE marker | u32BE payloadLength | payload[payloadLength]
 4. 流式 SHA-256 与 BEGIN 中上传方给出的正文摘要一致（`checksum-mismatch`）；
 5. 连接断开时仍未收尾的流 → `connection-closed-incomplete`。
 
+规则 1/2 是**到达即判定**的：DATA 载荷按网络到达顺序逐片交给增量校验器，
+只要完整的 6 字节条目头出现，就立即判定 `unknown-marker` / `entry-beyond-end`
+并把该流置为 `failed`——不必等整个传输块（帧）收齐，也不必等 END。因此上传
+方停在传输块末尾（帧未完成）时，维修员即可在查询接口看到失败原因；随后即使
+连接断开，原因也保留（已 `failed` 的流不会被 `connection-closed-incomplete`
+覆盖）。
+
+查询进度（`receivedBytes`）只统计**完整传输块**（已收齐的 DATA 帧）中的正
+文；仍在到达、停在块中途的未完整块不计入，避免把半块误报为已收。失败记录的
+进度同样只反映完整块。
+
 正文字节从第一个 DATA 帧起原样写入 spool 文件，验收通过后 `rename` 到
 `archive/<deviceId>/<recordId>.drec`，**不做任何重编码**，因此下载字节与
 打包前夹具逐字节相同（复测用 sha256 + 长度双重比对）。失败记录的 spool
@@ -63,9 +74,11 @@ Entry      := u16BE marker | u32BE payloadLength | payload[payloadLength]
 Frame := u32BE frameLen | u8 type | payload[frameLen-1]
 ```
 
-`frameLen` 含 type 字节；上限 4 MiB。接收端维护累积缓冲区，半帧/半条目
-跨 `read` 边界均无影响。一条连接内每个 BEGIN 分配一个连接本地 `streamId`
-（u32），DATA/END 都携带它，从而把交错片段准确归属到 `(deviceId, recordId)`。
+`frameLen` 含 type 字节；上限 4 MiB。接收端**不整帧缓冲**：长度前缀与 type
+字节解析后，DATA 载荷按到达的切片直接交给对应流（控制帧很小，整帧缓冲）。
+半帧/半条目跨 `read` 边界均无影响，且每条连接的常驻内存与帧大小无关。一条
+连接内每个 BEGIN 分配一个连接本地 `streamId`（u32），DATA/END 都携带它，从
+而把交错片段准确归属到 `(deviceId, recordId)`。
 
 | type | 名称 | payload |
 |---|---|---|
@@ -108,7 +121,8 @@ ID 字符集 `^[A-Za-z0-9._:-]{1,128}$`。协议级违例（非法帧长、未�
 
 失败时额外含 `"reason": "unknown-marker | entry-beyond-end | length-mismatch |
 incomplete-entry | checksum-mismatch | connection-closed-incomplete | ..."`
-与人类可读 `detail`。
+与人类可读 `detail`。`unknown-marker` / `entry-beyond-end` 会在坏条目头到达
+后立刻出现（即使所在传输块尚未收齐），并在随后断线时保持不变。
 
 ## 复测覆盖与内存保证
 
@@ -126,21 +140,29 @@ incomplete-entry | checksum-mismatch | connection-closed-incomplete | ..."`
 - **C**：独立连接上先完成 `dev-disc/rec-before` 并下载校验，再上传
   `dev-disc/rec-half` 半份后断连，断言半份失败、先前记录仍可下载。
 - **U**：进程内用 1 字节边界喂入帧解码器与条目校验器，确认半传输块/半条目
-  下归属与校验正确。
-- **内存**：服务端不缓存整份记录——正文以固定小切片 `writeSync` 写入
-  per-stream spool（显式文件偏移），校验器只保留 6 字节条目头，HTTP 下载
-  用文件流管道。复测通过 `/proc/<pid>/status` 的 `VmHWM` 断言单个服务进程
-  峰值驻留 ≤ 192 MiB（实测见 `.run/result.json` 与控制台 D3 行）。
+  下归属与校验正确；并确认流式解码器在**帧未收齐**时已把完整条目头交给
+  校验器并判出 `unknown-marker`（不会等整帧）。
+- **E**：64 条连接各打开一个声明长度接近 4 MiB 的 DATA 帧，却只写到**块中途**
+  （完整坏条目头已送达、帧未完成）即停住。断言：64 份坏记录立即 `failed`
+  且原因可查（未知标记/越界各 32），`receivedBytes` 为 0（未完整块不计进
+  度），坏件下载 404；随后在**同一连接**补齐该块并上传一份有效记录，64 份
+  均 `available` 且逐字节下载校验；最后断线，坏记录原因仍保留、可用记录仍
+  可下载。整个过程中单服务进程峰值 RSS ≤ 192 MiB。
+- **内存**：服务端不缓存整份记录，也不缓存整帧——正文以固定小切片
+  `writeSync` 写入 per-stream spool（显式文件偏移），校验器只保留 6 字节条目
+  头，HTTP 下载用文件流管道。复测通过 `/proc/<pid>/status` 的 `VmHWM` 断言
+  单个服务进程峰值驻留 ≤ 192 MiB（实测约 95 MiB；若退回整帧缓冲，E 场景下
+  会升到约 330 MiB 并超限）。
 
 目录结构：
 
 ```
-src/protocol.ts   线协议编解码 + DREC 条目标记
+src/protocol.ts   线协议编解码 + DREC 条目标记（含流式帧解码器）
 src/validator.ts  增量条目校验器（O(1) 每流内存）
 src/store.ts      注册表 + spool/archive 布局
-src/server.ts     TCP 上传服务 + HTTP API（单进程双监听）
-test/fixtures.ts  确定性夹具生成器（含 manifest）
-test/uploader.ts  混沌分片 + 多路交错上传客户端
+src/server.ts     TCP 上传服务 + HTTP API（单进程双监听，DATA 载荷流式接收）
+test/fixtures.ts  确定性夹具生成器（含 manifest 与 E 场景压力源）
+test/uploader.ts  混沌分片 + 多路交错上传客户端（支持中途停帧/补齐）
 test/retest.ts    复测编排与逐项断言
 retest.sh         一条复测命令
 ```

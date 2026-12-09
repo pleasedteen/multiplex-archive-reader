@@ -28,10 +28,9 @@ import {
   MAX_RECORD_BYTES,
   isValidId,
   parseBegin,
-  parseData,
   parseEnd,
   parseAbort,
-  type DecodedFrame,
+  type FrameStreamSink,
 } from './protocol';
 import { EntryStreamValidator } from './validator';
 import { ArchiveStore, type RecordInfo } from './store';
@@ -48,9 +47,127 @@ interface StreamCtx {
   archivePath: string;
   hasher: crypto.Hash;
   validator: EntryStreamValidator;
+  /** Every body byte handed to this stream (END/checksum semantics). */
   received: number;
+  /**
+   * Body bytes belonging to COMPLETE transport blocks (DATA frames). This is
+   * what the query API publishes as progress: a block that is still arriving
+   * (uploader stalled mid-frame) must not inflate the progress figure.
+   */
+  progress: number;
   filePos: number;
   state: 'active' | 'failed' | 'committed';
+}
+
+/** Valid control frames are tiny; reject oversized ones before buffering. */
+const MAX_CONTROL_FRAME_BYTES = 64 * 1024;
+
+/**
+ * Per-connection streaming sink for the upload frame decoder.
+ *
+ * Control frames (HELLO/BEGIN/END/ABORT) are buffered (they are small), but
+ * DATA payload bytes are fed to the target stream as soon as they arrive.
+ * That means a complete entry header inside an unfinished ~4 MiB block is
+ * validated immediately: a bad record becomes `failed` (with a queryable
+ * reason) before its frame finishes and even if the controller stalls or
+ * later disconnects. It also means no connection ever holds a whole frame,
+ * so 64 simultaneous stalled near-4 MiB blocks still fit in bounded memory.
+ */
+class UploadFrameSink implements FrameStreamSink {
+  private type = 0;
+  private control: Buffer | null = null;
+  private controlGot = 0;
+
+  /** Reassembled u32 streamId from the first 4 DATA payload bytes. */
+  private readonly dataStreamIdBuf = Buffer.alloc(4);
+  private dataHeaderGot = 0;
+  private dataCtx: StreamCtx | null = null;
+  /** Body bytes from the current DATA frame accepted into the active stream. */
+  private dataBodyAccepted = 0;
+
+  constructor(
+    private readonly server: ArchiveServer,
+    private readonly conn: ConnCtx,
+  ) {}
+
+  onFrameStart(type: number, payloadLength: number): void {
+    this.type = type;
+    this.control = null;
+    this.controlGot = 0;
+    this.dataHeaderGot = 0;
+    this.dataBodyAccepted = 0;
+    this.dataCtx = null;
+
+    if (type === FrameType.Data) {
+      if (payloadLength < 4) {
+        throw new ProtocolError(`DATA frame payload too short: ${payloadLength}`);
+      }
+      return;
+    }
+    if (payloadLength > MAX_CONTROL_FRAME_BYTES) {
+      throw new ProtocolError(
+        `control frame type 0x${type.toString(16)} payload too large: ${payloadLength}`,
+      );
+    }
+    if (payloadLength > 0) this.control = Buffer.allocUnsafe(payloadLength);
+  }
+
+  onPayloadChunk(chunk: Buffer): void {
+    if (this.type === FrameType.Data) {
+      this.acceptDataChunk(chunk);
+      return;
+    }
+
+    // Control frame: accumulate the whole (small) payload.
+    if (this.control) {
+      chunk.copy(this.control, this.controlGot);
+      this.controlGot += chunk.length;
+    }
+  }
+
+  onFrameEnd(): void {
+    if (this.type === FrameType.Data) {
+      const ctx = this.dataCtx;
+      if (ctx && ctx.state === 'active' && this.dataBodyAccepted > 0) {
+        ctx.progress += this.dataBodyAccepted;
+        this.server.store.touchProgress(ctx.rec, ctx.progress);
+      }
+      return;
+    }
+    const payload = this.control ?? Buffer.alloc(0);
+    this.control = null;
+    this.server.dispatchControlFrame(this.conn, this.type, payload);
+  }
+
+  private acceptDataChunk(chunk: Buffer): void {
+    let off = 0;
+
+    // First 4 payload bytes: the connection-local streamId. If the chunk
+    // boundary splits it, reassemble before routing any body bytes.
+    if (this.dataHeaderGot < 4) {
+      const take = Math.min(4 - this.dataHeaderGot, chunk.length);
+      chunk.copy(this.dataStreamIdBuf, this.dataHeaderGot, 0, take);
+      this.dataHeaderGot += take;
+      off += take;
+      if (this.dataHeaderGot < 4) return;
+
+      const streamId = this.dataStreamIdBuf.readUInt32BE(0);
+      const ctx = this.conn.streams.get(streamId);
+      if (!ctx) throw new ProtocolError(`DATA frame for unknown streamId ${streamId}`);
+      this.dataCtx = ctx;
+    }
+
+    if (off >= chunk.length) return;
+    const body = off === 0 ? chunk : chunk.subarray(off);
+    if (!this.dataCtx) return;
+    const wasActive = this.dataCtx.state === 'active';
+    this.server.acceptStreamBytes(this.dataCtx, body);
+    // Only tally bytes for a frame that is still active afterwards; a frame
+    // that trips validation mid-slice is failed and contributes no progress.
+    if (wasActive && this.dataCtx.state === 'active') {
+      this.dataBodyAccepted += body.length;
+    }
+  }
 }
 
 interface ConnCtx {
@@ -59,6 +176,8 @@ interface ConnCtx {
   decoder: FrameDecoder;
   streams: Map<number, StreamCtx>;
   closed: boolean;
+  /** Upload-frame streaming sink; payload bytes are processed as they arrive. */
+  sink: UploadFrameSink;
 }
 
 export interface ServerOptions {
@@ -123,12 +242,13 @@ export class ArchiveServer {
       decoder: new FrameDecoder(),
       streams: new Map(),
       closed: false,
-    };
+    } as ConnCtx;
+    conn.sink = new UploadFrameSink(this, conn);
     socket.setNoDelay(true);
 
     socket.on('data', (chunk: Buffer) => {
       try {
-        conn.decoder.feed(chunk, (frame) => this.onFrame(conn, frame));
+        conn.decoder.feedStreaming(chunk, conn.sink);
       } catch (err) {
         this.log(`[tcp] conn=${conn.id} framing/protocol error: ${(err as Error).message}`);
         this.destroyConnection(conn);
@@ -168,29 +288,27 @@ export class ArchiveServer {
     );
   }
 
-  private onFrame(conn: ConnCtx, frame: DecodedFrame): void {
-    switch (frame.type) {
+  /** Dispatch a fully buffered (small) control frame. */
+  dispatchControlFrame(conn: ConnCtx, type: number, payload: Buffer): void {
+    switch (type) {
       case FrameType.Hello: {
-        const version = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 0;
+        const version = payload.length >= 2 ? payload.readUInt16BE(0) : 0;
         if (version !== PROTOCOL_VERSION) {
           throw new ProtocolError(`unsupported protocol version ${version} (want ${PROTOCOL_VERSION})`);
         }
         return;
       }
       case FrameType.Begin:
-        this.onBegin(conn, frame.payload);
-        return;
-      case FrameType.Data:
-        this.onData(conn, frame.payload);
+        this.onBegin(conn, payload);
         return;
       case FrameType.End:
-        this.onEnd(conn, frame.payload);
+        this.onEnd(conn, payload);
         return;
       case FrameType.Abort:
-        this.onAbort(conn, frame.payload);
+        this.onAbort(conn, payload);
         return;
       default:
-        throw new ProtocolError(`unknown frame type 0x${frame.type.toString(16)}`);
+        throw new ProtocolError(`unknown frame type 0x${type.toString(16)}`);
     }
   }
 
@@ -237,6 +355,7 @@ export class ArchiveServer {
       hasher: crypto.createHash('sha256'),
       validator: new EntryStreamValidator(msg.declaredLength),
       received: 0,
+      progress: 0,
       filePos: 0,
       state: 'active',
     };
@@ -248,14 +367,16 @@ export class ArchiveServer {
     );
   }
 
-  private onData(conn: ConnCtx, payload: Buffer): void {
-    const { streamId, chunk } = parseData(payload);
-    const ctx = conn.streams.get(streamId);
-    if (!ctx) throw new ProtocolError(`DATA frame for unknown streamId ${streamId}`);
-
-    // A stream that already failed is drained: its remaining frames are
-    // discarded so the shared connection stays in framing sync and sibling
-    // streams (other devices, later records) keep working.
+  /**
+   * Consume one slice of body bytes for a stream as it arrives from the
+   * network (never a whole held-back DATA frame). Only this path feeds the
+   * spool file, the hash and the incremental validator.
+   *
+   * A stream that already failed is drained: its remaining bytes are
+   * discarded so the shared connection stays in framing sync and sibling
+   * streams (other devices, later records) keep working.
+   */
+  acceptStreamBytes(ctx: StreamCtx, chunk: Buffer): void {
     if (ctx.state !== 'active') return;
     if (chunk.length === 0) return;
 
@@ -268,8 +389,11 @@ export class ArchiveServer {
     ctx.filePos += chunk.length;
     ctx.hasher.update(chunk);
     ctx.received += chunk.length;
-    this.store.touchProgress(ctx.rec, ctx.received);
 
+    // Surface structural failures as soon as the deciding bytes arrive, not
+    // only once the enclosing DATA frame completes. e.g. a 6-byte entry
+    // header with an unknown marker deep inside a stalled ~4 MiB block
+    // flips this record to failed immediately and keeps its reason.
     ctx.validator.feed(chunk);
     if (ctx.validator.error) {
       this.failStream(ctx, ctx.validator.error.code, ctx.validator.error.message);
@@ -522,6 +646,8 @@ function toDto(r: RecordInfo): Record<string, unknown> {
     recordId: r.recordId,
     status: r.status,
     declaredLength: r.declaredLength,
+    // Progress only counts bytes in fully received transport blocks; a block
+    // still arriving (or one whose frame never finished) is not counted.
     receivedBytes: r.receivedBytes,
     startedAt: new Date(r.startedAt).toISOString(),
     updatedAt: new Date(r.updatedAt).toISOString(),

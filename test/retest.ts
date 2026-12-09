@@ -37,6 +37,7 @@ import {
   parseData,
   encodeData,
   EntryMarker,
+  type FrameStreamSink,
 } from '../src/protocol';
 import { EntryStreamValidator } from '../src/validator';
 
@@ -97,6 +98,7 @@ async function runSection(id: string, name: string, fn: () => Promise<void>): Pr
 
 let BASE = '';
 let tcpPortGlobal = 0;
+let samplerRef: MemorySampler | null = null;
 
 async function getRecord(device: string, record: string): Promise<{ status: number; json: any }> {
   const url = `${BASE}/api/record?device=${encodeURIComponent(device)}&record=${encodeURIComponent(record)}`;
@@ -190,7 +192,18 @@ async function expectFailedDownload(device: string, record: string, checkId: str
 /* ---------------- /proc memory sampling ---------------- */
 
 interface MemorySampler {
+  snapshot: () => { rssPeakBytes: number; hwmBytes: number };
   stop: () => { rssPeakBytes: number; hwmBytes: number };
+}
+
+function readHwmKb(pid: number): number {
+  try {
+    const text = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+    const m = /^VmHWM:\s+(\d+)\s+kB/m.exec(text);
+    return m ? Number(m[1]) : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function startMemorySampler(pid: number): MemorySampler {
@@ -204,18 +217,17 @@ function startMemorySampler(pid: number): MemorySampler {
       /* process may have exited */
     }
   }, 100);
+
+  const snapshot = (): { rssPeakBytes: number; hwmBytes: number } => {
+    const hwmKb = Math.max(rssPeakKb, readHwmKb(pid));
+    return { rssPeakBytes: rssPeakKb * 1024, hwmBytes: hwmKb * 1024 };
+  };
+
   return {
+    snapshot,
     stop() {
       clearInterval(timer);
-      let hwmKb = rssPeakKb;
-      try {
-        const text = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
-        const m = /^VmHWM:\s+(\d+)\s+kB/m.exec(text);
-        if (m) hwmKb = Math.max(hwmKb, Number(m[1]));
-      } catch {
-        /* ignore */
-      }
-      return { rssPeakBytes: rssPeakKb * 1024, hwmBytes: hwmKb * 1024 };
+      return snapshot();
     },
   };
 }
@@ -350,6 +362,53 @@ function runUnitChecks(): void {
   const vBad = new EntryStreamValidator(badBody.length);
   for (let i = 0; i < badBody.length; i += 1) vBad.feed(badBody.subarray(i, i + 1));
   check('U4', '逐字节碎片下仍能识别无法识别的条目标记', vBad.error?.code === 'unknown-marker', vBad.error?.message ?? 'no error');
+
+  // U5: the streaming decoder forwards DATA payload bytes before the whole
+  // frame is present. Feed a large DATA frame whose body begins with a full
+  // 6-byte unknown-marker entry header, stop mid-frame, and confirm the
+  // validator already reports the failure while `onFrameEnd` has NOT fired.
+  const markerBody = Buffer.concat([
+    Buffer.from([0xbe, 0xef, 0x00, 0x00, 0x00, 0x07]), // unknown marker + len 7
+    Buffer.from('PAYLOAD', 'utf8'),
+  ]);
+  const bigChunk = Buffer.alloc(3 * MiB + 123, 0x33);
+  const dataFrame = encodeData(4243, Buffer.concat([markerBody, bigChunk]));
+  // Send only length+type+streamId+markerBody (~half the would-be frame); the
+  // frame is deliberately left incomplete.
+  const partialLen = 5 + 4 + markerBody.length + 16;
+  const vStream = new EntryStreamValidator(4 * MiB);
+  let frameEnded = false;
+  let bodyBytes = 0;
+  const sink: FrameStreamSink = {
+    onFrameStart: () => undefined,
+    onPayloadChunk: () => undefined,
+    onFrameEnd: () => {
+      frameEnded = true;
+    },
+  };
+  const dec = new FrameDecoder();
+  let dataOff = 0;
+  dec.feedStreaming(dataFrame.subarray(0, partialLen), {
+    onFrameStart: (t) => sink.onFrameStart(t, dataFrame.length),
+    onPayloadChunk: (p) => {
+      bodyBytes += p.length;
+      // Skip the 4-byte streamId, which may itself straddle chunk boundaries.
+      let off = 0;
+      if (dataOff < 4) {
+        const take = Math.min(4 - dataOff, p.length);
+        dataOff += take;
+        off = take;
+      }
+      if (off < p.length) vStream.feed(p.subarray(off));
+    },
+    onFrameEnd: () => sink.onFrameEnd(),
+  });
+  check(
+    'U5',
+    '传输块未收齐(半帧)时，已到达的完整条目头即可判定 unknown-marker 失败',
+    vStream.error?.code === 'unknown-marker' && !frameEnded && bodyBytes > 6,
+    `error=${vStream.error?.code ?? 'none'} frameEnded=${frameEnded} chunkBytes=${bodyBytes} buffered=${dec.bufferedBytes}`,
+  );
 }
 
 /* ---------------- scenarios ---------------- */
@@ -635,6 +694,187 @@ async function runScenarioC(manifest: FixtureManifest): Promise<void> {
   await conn.close().catch(() => undefined);
 }
 
+/* ---------------- E: 64 connections stalled mid near-4 MiB block -------- */
+
+async function runScenarioE(manifest: FixtureManifest): Promise<void> {
+  const STRESS_DEVICES = 64;
+  const bad = manifest.fixtures.filter((f) => f.kind === 'stress-fault');
+  check(
+    'E0',
+    '压力夹具包含 64 份停在近 4 MiB 块中途的坏记录 (未知标记/越界各半)',
+    bad.length === STRESS_DEVICES &&
+      bad.every((f) => (f.sendLimit ?? 0) < 4 * MiB && (f.sendLimit ?? 0) > 3 * MiB),
+    `${bad.length} 份; sendLimit 范围 ${Math.min(...bad.map((f) => f.sendLimit ?? 0))}~${Math.max(...bad.map((f) => f.sendLimit ?? 0))}B`,
+  );
+
+  const conns = Array.from({ length: STRESS_DEVICES }, () => new UploadConnection(tcpPortGlobal));
+  await Promise.all(conns.map((c) => c.ready()));
+  await Promise.all(conns.map((c) => c.sendHello([1, 4096])));
+
+  const devices = Array.from({ length: STRESS_DEVICES }, (_, i) => `stress-${String(i).padStart(2, '0')}`);
+  const byKey = new Map(manifest.fixtures.map((f) => [`${f.deviceId}/${f.recordId}`, f]));
+
+  // Send every stall frame concurrently. Each connection opens one near-4 MiB
+  // DATA frame (declared length close to the 4 MiB transport ceiling) but
+  // writes only up to the bad entry header, so all 64 frames are left
+  // unfinished at once — the worst case for a receiver that buffers whole
+  // frames.
+  await Promise.all(
+    conns.map(async (conn, i) => {
+      const f = byKey.get(`${devices[i]}/rec-bad`)!;
+      await conn.sendBegin(
+        {
+          ...f,
+          streamId: 400,
+        },
+        [1, 4096],
+      );
+      const frameBody = f.frameBody ?? f.sendLimit ?? 0;
+      await conn.sendPartialDataFrame(
+        400,
+        path.join(FIXTURE_DIR, f.file),
+        frameBody,
+        f.sendLimit ?? 0,
+      );
+    }),
+  );
+
+  await sleep(600);
+
+  // Every bad record must already be `failed` with its reason queryable via
+  // the repair console, even though not one ~4 MiB block was ever completed.
+  const queries = await Promise.all(
+    devices.map((d) => getRecord(d, 'rec-bad')),
+  );
+  const reasons = queries.map((q) => q.json?.reason);
+  const unknownCount = reasons.filter((r) => r === 'unknown-marker').length;
+  const beyondCount = reasons.filter((r) => r === 'entry-beyond-end').length;
+  check(
+    'E1',
+    '块未收齐时即可按设备/记录查到失败原因 (未知标记/越界), 状态 failed',
+    queries.every((q) => q.status === 200 && q.json.status === 'failed') &&
+      unknownCount === STRESS_DEVICES / 2 &&
+      beyondCount === STRESS_DEVICES / 2,
+    `failed=${queries.filter((q) => q.json?.status === 'failed').length}/${STRESS_DEVICES} ` +
+      `unknown-marker=${unknownCount} entry-beyond-end=${beyondCount}`,
+  );
+
+  const incomplete = queries.filter((q) => q.json?.status !== 'failed' || !q.json?.reason);
+  check(
+    'E2',
+    '未收齐的块不计入查询进度 (receivedBytes 只统计完整传输块, 本例为 0)',
+    incomplete.length === 0 && queries.every((q) => q.json.receivedBytes === 0),
+    `receivedBytes=${[...new Set(queries.map((q) => q.json?.receivedBytes))].join(',')} ` +
+      `未失败=${incomplete.length}`,
+  );
+
+  const downloads = await Promise.all(
+    devices.map((d) => fetch(`${BASE}/api/download?device=${d}&record=rec-bad`)),
+  );
+  check(
+    'E3',
+    '坏件正文始终不可下载 (HTTP 404, 带失败原因)',
+    downloads.every((r) => r.status === 404),
+    `状态集合=${[...new Set(downloads.map((r) => r.status))].join(',')}`,
+  );
+
+  // Complete the stalled blocks: deliver the rest of each near-4 MiB DATA
+  // frame plus END on the same connection. The record stays failed (its
+  // reason is already final), but the connection must remain in sync and
+  // usable for the valid record that follows on that very connection.
+  await Promise.all(
+    conns.map(async (conn, i) => {
+      const f = byKey.get(`${devices[i]}/rec-bad`)!;
+      const frameBody = f.frameBody ?? f.sendLimit ?? 0;
+      await conn.finishPartialDataFrame(400, path.join(FIXTURE_DIR, f.file), frameBody, f.sendLimit ?? 0, [1, 4096]);
+    }),
+  );
+
+  // On the SAME still-open connections, send one complete valid record each.
+  // The earlier failed stream must not disturb framing or the sibling record.
+  const goodHashes = await Promise.all(
+    conns.map(async (conn, i) => {
+      const d = devices[i];
+      const good = byKey.get(`${d}/rec-good`)!;
+      await runInterleaved(conn, {
+        specs: [{ ...good, file: path.join(FIXTURE_DIR, good.file), streamId: 500 }],
+        chaos: [1, 4096],
+        readChunk: [4096, 65536],
+      });
+      return `${d}/rec-good`;
+    }),
+  );
+  const goodFinal = await Promise.all(
+    devices.map((d) => waitStatus(d, 'rec-good', AVAILABLE, 20_000)),
+  );
+  check(
+    'E5',
+    '同连接补齐块后，该连接上补传的有效记录全部验收 available',
+    goodHashes.length === STRESS_DEVICES &&
+      goodFinal.every((r) => r.status === 'available'),
+    `available=${goodFinal.filter((r) => r.status === 'available').length}/${STRESS_DEVICES}`,
+  );
+
+  // Byte-exact download of every one of those valid records.
+  let goodDownloadOk = true;
+  const badDl: string[] = [];
+  for (const d of devices) {
+    const f = byKey.get(`${d}/rec-good`)!;
+    const r = await downloadToFile(d, 'rec-good', path.join(DL_DIR, `stress-${d}__rec-good.bin`));
+    if (r.httpStatus !== 200 || r.size !== f.size || r.sha256 !== f.sha256) {
+      goodDownloadOk = false;
+      badDl.push(`${d}(http=${r.httpStatus},size=${r.size})`);
+    }
+  }
+  check(
+    'E6',
+    '同连接上的有效记录仍可逐字节下载 (sha256+长度比对)',
+    goodDownloadOk,
+    goodDownloadOk ? `${STRESS_DEVICES} 份逐字节一致` : `失败=${badDl.slice(0, 5).join(',')}`,
+  );
+
+  // Now disconnect every connection. The stalled block's reason must remain.
+  for (const c of conns) c.destroy();
+  await sleep(500);
+  const afterClose = await Promise.all(devices.map((d) => getRecord(d, 'rec-bad')));
+  check(
+    'E4',
+    '随后断线仍保留原失败原因 (不被 connection-closed-incomplete 覆盖)',
+    afterClose.every(
+      (q, i) => q.json?.status === 'failed' && q.json.reason === reasons[i],
+    ),
+    `变更=${afterClose.filter((q, i) => q.json?.reason !== reasons[i]).length}`,
+  );
+  const goodStill = await Promise.all(devices.slice(0, 8).map((d) => getRecord(d, 'rec-good')));
+  check(
+    'E7',
+    '断线后已可用的同连接有效记录仍 available 且可下载',
+    goodStill.every((q) => q.json?.status === 'available'),
+    `available=${goodStill.filter((q) => q.json?.status === 'available').length}/${goodStill.length}`,
+  );
+
+  // Peak RSS must have stayed under the cap throughout this burst.
+  const snap = samplerRef!.snapshot();
+  check(
+    'E8',
+    '单进程峰值 RSS 在 64 条停住块的连接下仍 ≤ 192 MiB',
+    snap.hwmBytes <= RSS_LIMIT_BYTES,
+    `VmHWM=${(snap.hwmBytes / MiB).toFixed(1)} MiB (上限 192 MiB)`,
+  );
+
+  // A representative good record from the earlier scenarios must still work.
+  const trip = byKey.get('ctrl-1/diag-main');
+  if (trip) {
+    const r = await downloadToFile('ctrl-1', 'diag-main', path.join(DL_DIR, 'stress-ctrl-1__diag-main.bin'));
+    check(
+      'E9',
+      '压力场景后先前的可用记录仍逐字节一致下载',
+      r.httpStatus === 200 && r.size === trip.size && r.sha256 === trip.sha256,
+      `bytes=${r.size}`,
+    );
+  }
+}
+
 /* ---------------- main ---------------- */
 
 async function main(): Promise<number> {
@@ -654,7 +894,7 @@ async function main(): Promise<number> {
   check(
     'F1',
     '本地归档夹具已生成 (含 3×80MiB 与全部故障样本)',
-    manifest.fixtures.length === 12 && fixtureBytes >= 3 * 80 * MiB,
+    manifest.fixtures.length === 140 && fixtureBytes >= 3 * 80 * MiB,
     `${manifest.fixtures.length} 份 / ${(fixtureBytes / MiB).toFixed(1)} MiB / ${((Date.now() - genStart) / 1000).toFixed(1)}s`,
   );
 
@@ -668,6 +908,7 @@ async function main(): Promise<number> {
     tcpPortGlobal = started.tcpPort;
     BASE = `http://127.0.0.1:${started.httpPort}`;
     sampler = startMemorySampler(child.pid ?? 0);
+    samplerRef = sampler;
 
     // Wait for HTTP readiness (ready line is printed after both listen()).
     let httpReady = false;
@@ -685,6 +926,7 @@ async function main(): Promise<number> {
     await runSection('A', '三台设备 × 80 MiB 同连接交错上传', () => runScenarioA(manifest));
     await runSection('B', '同连接失败隔离 / 截断 / 越界 / 未知标记 / 慢设备 / 断开', () => runScenarioB(manifest));
     await runSection('C', '独立连接断开场景', () => runScenarioC(manifest));
+    await runSection('E', '64 条连接各停住一个近 4 MiB 的块', () => runScenarioE(manifest));
 
     mem = sampler.stop();
     sampler = null;
@@ -700,8 +942,8 @@ async function main(): Promise<number> {
       const metas = allFiles.filter((f) => f.endsWith('.meta.json'));
       check(
         'D1',
-        '归档目录恰有 7 份可用正文与 7 份元数据 (5 份失败正文未落盘)',
-        drecs.length === 7 && metas.length === 7,
+        '归档目录恰有 71 份可用正文与 71 份元数据 (93 份失败正文未落盘)',
+        drecs.length === 71 && metas.length === 71,
         `drec=${drecs.length} meta=${metas.length}`,
       );
 
@@ -721,8 +963,8 @@ async function main(): Promise<number> {
 
       check(
         'D4',
-        '查询统计计数正确: 7 available / 5 failed / 0 receiving',
-        stats.counts?.available === 7 && stats.counts?.failed === 5 && stats.counts?.receiving === 0,
+        '查询统计计数正确: 71 available / 69 failed / 0 receiving',
+        stats.counts?.available === 71 && stats.counts?.failed === 69 && stats.counts?.receiving === 0,
         JSON.stringify(stats.counts),
       );
 

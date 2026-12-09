@@ -167,43 +167,141 @@ export function encodeAbort(streamId: number, reasonCode: number): Buffer {
 
 export interface DecodedFrame {
   type: number;
-  /** Payload view (type byte excluded); valid only during the emit call. */
+  /** Payload buffer (type byte excluded); valid only during the emit call. */
   payload: Buffer;
 }
 
 /**
+ * Payload streaming sink used by {@link FrameDecoder.feedStreaming}.
+ *
+ * The decoder never buffers a whole frame: once the type byte is parsed the
+ * payload bytes are handed to the sink in whatever slices arrive from the
+ * network. This is what lets the receiver validate a DATA frame's entry
+ * headers while the frame is still incomplete (a controller may stall in the
+ * middle of a ~4 MiB block) and keeps per-connection memory O(1) regardless
+ * of concurrent connections.
+ *
+ * `onFrameStart` is called exactly once per frame, before any payload chunk.
+ * `onPayloadChunk` is called zero or more times; the slices are only valid
+ * for the duration of the call.
+ */
+export interface FrameStreamSink {
+  onFrameStart(type: number, payloadLength: number): void;
+  onPayloadChunk(chunk: Buffer): void;
+  onFrameEnd(): void;
+}
+
+/**
  * Streaming length-prefixed frame decoder. Feed arbitrary TCP chunks;
- * `emit` is called once per complete frame. Partial frames stay buffered.
+ * `emit` is called once per complete frame (payload assembled in memory).
+ * Partial frames stay buffered across feed calls.
  * A declared length outside the allowed range throws ProtocolError (the
  * connection must be torn down — the byte stream can no longer be framed).
+ *
+ * `feedStreaming` is the memory-bounded variant used by the server: payload
+ * bytes are forwarded as they arrive instead of being accumulated for the
+ * whole frame. Both entry points share one incremental parser state machine
+ * and must not be mixed on a single decoder instance.
  */
 export class FrameDecoder {
-  private rx: Buffer = Buffer.alloc(0);
+  // Incremental parser state (persists across feed calls).
+  private readonly lenBuf = Buffer.alloc(4);
+  private lenGot = 0;
+  private inFrame = false;
+  private needType = false;
+  private type = 0;
+  private payloadRemaining = 0;
+
+  // State backing the compatibility `feed()` entry point.
+  private flatEmit: ((frame: DecodedFrame) => void) | null = null;
+  private flatType = 0;
+  private flatPayload: Buffer = Buffer.alloc(0);
+  private flatOff = 0;
+  private readonly flatSink: FrameStreamSink = {
+    onFrameStart: (type, payloadLength) => {
+      this.flatType = type;
+      this.flatPayload = Buffer.allocUnsafe(payloadLength);
+      this.flatOff = 0;
+    },
+    onPayloadChunk: (chunk) => {
+      chunk.copy(this.flatPayload, this.flatOff);
+      this.flatOff += chunk.length;
+    },
+    onFrameEnd: () => {
+      const emit = this.flatEmit;
+      const payload = this.flatPayload;
+      if (emit) emit({ type: this.flatType, payload });
+      // The assembled payload spans many feed() calls; release it only once
+      // the complete frame has been emitted.
+      this.flatPayload = Buffer.alloc(0);
+    },
+  };
 
   feed(chunk: Buffer, emit: (frame: DecodedFrame) => void): void {
-    this.rx = this.rx.length === 0 ? chunk : Buffer.concat([this.rx, chunk]);
-
-    for (;;) {
-      if (this.rx.length < 4) return;
-      const frameLen = this.rx.readUInt32BE(0);
-      if (frameLen < 1 || frameLen > MAX_FRAME_LEN) {
-        throw new ProtocolError(`illegal frame length ${frameLen}`);
-      }
-      const total = 4 + frameLen;
-      if (this.rx.length < total) return; // wait for the rest of the frame
-
-      const type = this.rx.readUInt8(4);
-      const payload = this.rx.subarray(5, total);
-      emit({ type, payload });
-
-      // Consume. subarray keeps the backing buffer alive only until the
-      // next feed() replaces this.rx; worst-case retention is one max frame.
-      this.rx = this.rx.subarray(total);
+    this.flatEmit = emit;
+    try {
+      this.pushStreaming(chunk, this.flatSink);
+    } finally {
+      // Do not retain the caller's callback across calls.
+      this.flatEmit = null;
     }
   }
 
+  feedStreaming(chunk: Buffer, sink: FrameStreamSink): void {
+    this.pushStreaming(chunk, sink);
+  }
+
   get bufferedBytes(): number {
-    return this.rx.length;
+    if (!this.inFrame) return this.lenGot;
+    return this.lenGot + (this.needType ? 1 : 0) + this.payloadRemaining;
+  }
+
+  private pushStreaming(chunk: Buffer, sink: FrameStreamSink): void {
+    let off = 0;
+    const n = chunk.length;
+
+    while (off < n) {
+      if (!this.inFrame) {
+        const take = Math.min(4 - this.lenGot, n - off);
+        chunk.copy(this.lenBuf, this.lenGot, off, off + take);
+        this.lenGot += take;
+        off += take;
+        if (this.lenGot < 4) continue; // need more length bytes
+
+        const frameLen = this.lenBuf.readUInt32BE(0);
+        if (frameLen < 1 || frameLen > MAX_FRAME_LEN) {
+          throw new ProtocolError(`illegal frame length ${frameLen}`);
+        }
+        this.payloadRemaining = frameLen - 1;
+        this.lenGot = 0;
+        this.needType = true;
+        this.inFrame = true;
+      }
+
+      if (this.needType) {
+        if (off >= n) return; // type byte arrives in the next feed()
+        this.type = chunk.readUInt8(off);
+        off += 1;
+        this.needType = false;
+        sink.onFrameStart(this.type, this.payloadRemaining);
+        if (this.payloadRemaining === 0) {
+          this.inFrame = false;
+          sink.onFrameEnd();
+        }
+        continue;
+      }
+
+      const take = Math.min(this.payloadRemaining, n - off);
+      if (take > 0) {
+        sink.onPayloadChunk(chunk.subarray(off, off + take));
+        off += take;
+        this.payloadRemaining -= take;
+      }
+      if (this.payloadRemaining === 0) {
+        this.inFrame = false;
+        sink.onFrameEnd();
+      }
+    }
   }
 }
 

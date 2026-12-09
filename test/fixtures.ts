@@ -35,7 +35,8 @@ export type FixtureKind =
   | 'fault-overrun'
   | 'truncatable'
   | 'slow-partial'
-  | 'disconnect-half';
+  | 'disconnect-half'
+  | 'stress-fault';
 
 export interface FixtureEntry {
   deviceId: string;
@@ -47,6 +48,10 @@ export interface FixtureEntry {
   kind: FixtureKind;
   /** For truncatable/slow/disconnect fixtures: bytes the uploader sends. */
   sendLimit?: number;
+  /** For stress-fault fixtures: declared body length of the stalled DATA
+   *  frame (close to the 4 MiB transport ceiling); `sendLimit` is just the
+   *  prefix actually written before the stall. */
+  frameBody?: number;
 }
 
 export interface FixtureManifest {
@@ -229,6 +234,80 @@ function buildOverrunFixture(absPath: string): { size: number; sha256: string } 
   return bf.finish();
 }
 
+/** One stress device's body layout (see buildStressSource). */
+export interface StressShape {
+  /** Declared body length of the near-4 MiB DATA frame the client opens. */
+  frameBody: number;
+  /** Prefix the client writes before stalling (ends just past the bad header). */
+  stallAt: number;
+  /** Variant of the fault embedded at the block interior. */
+  variant: 'unknown-marker' | 'beyond-end';
+  /** Payload length the header advertises (for the detail message). */
+  payloadLength: number;
+  size: number;
+  sha256: string;
+}
+
+/** Build a >4 MiB body with a valid RECORD_HEADER + DIAG_BLOB prefix whose
+ *  next entry header is embedded inside the first ~4 MiB block. The client
+ *  opens a DATA frame declaring a near-4 MiB block but writes only up to
+ *  `stallAt` (just past the bad header), leaving the frame incomplete with
+ *  the deciding 6 bytes already delivered. Later the client sends the rest
+ *  of that frame plus END, satisfying the declared length. */
+function buildStressSource(
+  absPath: string,
+  variant: 'unknown-marker' | 'beyond-end',
+): StressShape {
+  const bf = new BodyFile(absPath);
+  bf.entry(
+    EntryMarker.RecordHeader,
+    Buffer.from(JSON.stringify({ format: 'drec-body-v1', kind: 'diagnostic-archive', stress: variant }), 'utf8'),
+  );
+
+  // The bad header's offset depends on its byte length, so compute geometry
+  // first: a DIAG_BLOB payload that puts the next header at `headerAt`.
+  const marker = variant === 'unknown-marker' ? 0xbEEF : EntryMarker.DiagBlob;
+  const payloadLength = variant === 'unknown-marker' ? 400 * 1024 : 3 * MiB + 64 * 1024;
+  const filler = 96 * 1024;
+
+  // DIAG_BLOB prefix ending at `headerAt`, then the bad 6-byte header, its
+  // declared payload, then filler. The receiver validates the bad header as
+  // soon as its 6 bytes arrive, independent of how much of the DATA frame
+  // remains.
+  const headerAt = 3_910_000;
+  const head = bf.pos;
+  const blobPayload = headerAt - head - 6;
+  if (blobPayload < 1024) throw new Error('stress fixture geometry invalid');
+  writeBlobEntry(bf, blobPayload, makePattern(0x9009));
+
+  const badHeader = Buffer.alloc(6);
+  badHeader.writeUInt16BE(marker, 0);
+  badHeader.writeUInt32BE(payloadLength, 2);
+  bf.write(badHeader);
+  const headerEnd = bf.pos;
+  bf.write(Buffer.alloc(400 * 1024, 0x5c));
+  bf.write(Buffer.alloc(filler, 0x21));
+  const result = bf.finish();
+
+  // The stress client opens a single near-4 MiB DATA frame for this body,
+  // writing only up to stallAt (just past the bad header) and stalling.
+  // frameBody <= MAX_FRAME_LEN-4 keeps the declared block legal; the actual
+  // bytes written leave the frame incomplete until the client resumes it.
+  const frameBody = 3_976_000;
+  const stallAt = headerEnd + 1500;
+  if (stallAt > frameBody) throw new Error('stress stall point past declared block');
+  if (frameBody + 4 + 1 > 4 * 1024 * 1024) throw new Error('stress block would exceed frame limit');
+  // No complete block here, so this record never contributes progress.
+  return {
+    frameBody,
+    stallAt,
+    variant,
+    payloadLength,
+    size: result.size,
+    sha256: result.sha256,
+  };
+}
+
 export function generateFixtures(fixtureDir: string): FixtureManifest {
   fs.rmSync(fixtureDir, { recursive: true, force: true });
   fs.mkdirSync(fixtureDir, { recursive: true });
@@ -259,6 +338,7 @@ export function generateFixtures(fixtureDir: string): FixtureManifest {
   }
 
   // Small valid records used by the isolation/disconnect scenarios.
+  const smallSha256 = new Map<string, string>();
   const smallSpecs: Array<{
     deviceId: string;
     recordId: string;
@@ -274,6 +354,7 @@ export function generateFixtures(fixtureDir: string): FixtureManifest {
   ];
   for (const s of smallSpecs) {
     const r = buildExactValidRecord(path.join(fixtureDir, s.rel), s.bytes, s.deviceId, s.recordId, s.seed);
+    smallSha256.set(s.recordId, r.sha256);
     add({ deviceId: s.deviceId, recordId: s.recordId, file: s.rel, size: r.size, sha256: r.sha256, kind: s.kind });
   }
 
@@ -334,6 +415,47 @@ export function generateFixtures(fixtureDir: string): FixtureManifest {
     kind: 'disconnect-half',
     sendLimit: 300 * 1024,
   });
+
+  // Stress fixtures for scenario E: 64 connections each stall inside one
+  // near-4 MiB block, and each later completes ONE valid record on that same
+  // connection. There are two source files (unknown-marker / beyond-end);
+  // each device points at one of them.
+  const STRESS_DEVICES = 64;
+  const stressVariants: Array<'unknown-marker' | 'beyond-end'> = ['unknown-marker', 'beyond-end'];
+  const stressShapes = new Map<string, StressShape & { size: number; sha256: string }>();
+  const stressManifestSource = new Map<string, { rel: string; size: number; sha256: string }>();
+  for (const v of stressVariants) {
+    const rel = path.join('stress', `${v}-source.drec`);
+    const abs = path.join(fixtureDir, rel);
+    const shape = buildStressSource(abs, v);
+    stressShapes.set(v, shape);
+    stressManifestSource.set(v, { rel, size: shape.size, sha256: shape.sha256 });
+  }
+  const stressGoodSha = smallSha256.get('rec-good-a')!;
+  for (let i = 0; i < STRESS_DEVICES; i += 1) {
+    const variant = stressVariants[i % 2];
+    const deviceId = `stress-${String(i).padStart(2, '0')}`;
+    const shape = stressShapes.get(variant)!;
+    const src = stressManifestSource.get(variant)!;
+    add({
+      deviceId,
+      recordId: 'rec-bad',
+      file: src.rel,
+      size: src.size,
+      sha256: src.sha256,
+      kind: 'stress-fault',
+      sendLimit: shape.stallAt,
+      frameBody: shape.frameBody,
+    });
+    add({
+      deviceId,
+      recordId: 'rec-good',
+      file: path.join('small', 'good-a.drec'),
+      size: 256 * 1024,
+      sha256: stressGoodSha,
+      kind: 'valid-small',
+    });
+  }
 
   const manifest: FixtureManifest = {
     format: 'drec-fixture-manifest-v1',
