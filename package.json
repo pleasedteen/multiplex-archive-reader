@@ -1,0 +1,19 @@
+{
+  "name": "drec-archive-receiver",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local diagnostic record archive receiver: interleaved multi-device uploads over one connection, streaming validation, byte-exact download",
+  "type": "commonjs",
+  "main": "dist/src/server.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/src/server.js",
+    "fixtures": "npm run build && node dist/test/fixtures.js",
+    "retest": "npm run build && node dist/test/retest.js",
+    "test": "npm run retest"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}
