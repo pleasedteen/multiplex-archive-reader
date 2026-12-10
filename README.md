@@ -15,9 +15,15 @@ npm run retest     # 编译 + 生成夹具 + 启动服务 + 逐项断言，80 �
 ```
 
 复测输出形如 `PASS  A6-ctrl-1      下载 ctrl-1/diag-main ... — bytes=83886080 sha256=...`，
-结束时打印 `N PASS / M FAIL`、服务进程峰值 RSS（VmHWM）与总耗时。
-产物在 `.run/`：`fixtures/`（夹具 + `manifest.json`）、`server-data/`（归档）、
-`downloads/`（下载比对文件）、`server.log`、`result.json`（机器可读逐项结果）。
+E 段结束时打印两轮对照结论（`R1 恰好填满 ... 64/64 ... RSS HWM=...`、
+`R2 越界一字节 ... 坏记录块正文前早失败=true ...`），最后打印
+`N PASS / M FAIL`、各服务进程峰值 RSS（VmHWM）与总耗时。
+产物在 `.run/`：`fixtures/`（A–D 夹具 + `manifest.json`）、`server-data/`（主场景归档）、
+`downloads/`（主场景下载比对文件）、`block-fleet/`（E 的 64+1 块夹具与
+`fleet-manifest.json`）、`round1-server-data/`·`round2-server-data/`·
+`round1-downloads/`·`round2-downloads/`·`round1-server.log`·`round2-server.log`
+（E 两轮各自独立的服务产物）、`server.log`、`result.json`（机器可读逐项结果，
+含 `blockRounds` 两轮指标）。
 
 单独生成夹具：`npm run fixtures`（输出到 `.run/fixtures`，可传目录参数）。
 手工启动服务：`npm start`（默认 `127.0.0.1:19100` 上传、`127.0.0.1:19101` HTTP、
@@ -56,6 +62,27 @@ Entry      := u16BE marker | u32BE payloadLength | payload[payloadLength]
 `archive/<deviceId>/<recordId>.drec`，**不做任何重编码**，因此下载字节与
 打包前夹具逐字节相同（复测用 sha256 + 长度双重比对）。失败记录的 spool
 立即删除，归档目录中不存在其正文，下载接口永远返回 404。
+
+### 块中途暂停的进度可见性与越界早判定
+
+接收端使用**流式帧解析器**（`StreamingFrameDecoder`）：DATA 帧的长度前缀、
+类型与 `u32 streamId` 一旦解析完成，帧体内的记录字节就按到达切片增量执行
+写 spool / sha256 / 条目校验 / `receivedBytes` 记账，不必等整个 4 MiB 帧到齐。
+因此控制器在一个接近 4 MiB 的块正文传到 3 MiB 时暂停（帧仍半开），维修端
+`GET /api/record` 查到的 `receivedBytes` 仍精确包含“已完整收到的前置条目 +
+当前块 6 字节条目头 + 已到的 3 MiB 块正文”。
+
+另一方面，仅凭**块长**（DATA 帧 `frameLen` 推出的本帧正文字节数，或 DREC
+条目头中的 `payloadLength`）与**归属**（帧内 `streamId → (deviceId,recordId)`），
+即可在块正文处理前判定该块是否越过 BEGIN 声明的记录末尾：
+
+- 传输块级：`ctx.received + (frameLen - 1 - 4) > declaredLength`；
+- 条目级：校验器解析完 6 字节条目头后 `pos + 6 + payloadLength > totalLength`。
+
+命中即把该流置为 `failed`（`reason=entry-beyond-end`，detail 给出越界字节数
+与判定依据），随后到达的同一帧剩余字节与后续帧一律丢弃但保持帧同步；该记录
+在块正文发出前就可经 HTTP 查到失败，且任何时候下载均为 404。记录级失败不
+拆除连接：同一连接上的其他有效记录、以及出错设备之后的新记录照常验收与下载。
 
 ## 上传线协议（TCP，默认 19100）
 
@@ -126,21 +153,48 @@ incomplete-entry | checksum-mismatch | connection-closed-incomplete | ..."`
 - **C**：独立连接上先完成 `dev-disc/rec-before` 并下载校验，再上传
   `dev-disc/rec-half` 半份后断连，断言半份失败、先前记录仍可下载。
 - **U**：进程内用 1 字节边界喂入帧解码器与条目校验器，确认半传输块/半条目
-  下归属与校验正确。
+  下归属与校验正确（U5 额外验证 `StreamingFrameDecoder` 逐字节增量还原
+  多 KiB DATA 块）。
+- **E（两轮对照，64 连接负载）**：`test/blocks.ts` 生成 64 份“前置
+  RecordHeader 条目 + 单个约 4 MiB 的 DiagBlob 块条目（块条目 = 4 MiB − 64 B）”
+  夹具；每轮**另起一个单服务进程**（独立数据目录与 `/proc` VmHWM 采样），
+  用 **64 条 TCP 连接**各传一份，所有 worker 在各自块正文恰好传到 **3 MiB**
+  时经同一屏障同时暂停（承载大块的 DATA 帧保持半开）：
+  - **R1 恰好填满**（`badIndex=-1`）：暂停点经 HTTP 逐份断言
+    `receiving` 且 `receivedBytes == 头条目字节 + 6 + 3 MiB`（64/64 精确，
+    含当前块已收部分），暂停中下载全部 409；放行续传后 64 份全部
+    `available`，64 份下载 sha256+长度逐字节一致。
+  - **R2 越界一字节**（连接 7 的块 `payloadLength` 与实际载荷均 +1，BEGIN
+    仍声明恰好填满的长度）：该连接只写出 15 字节块头（帧长/类型/streamId/
+    6 字节条目头）后，复测即在**块正文发出前**轮询到
+    `failed/entry-beyond-end`（detail 明示累计 4194385 越过声明 4194384
+    恰 1 字节）且下载 404；随后该 worker 仍参与 3 MiB 同步暂停（服务端排空
+    失败流字节）。暂停点其余 63/63 进度精确、下载 409，坏记录保持 failed；
+    续传完成后 63 份好块全部 available 并逐字节下载一致；坏连接上随后上传的
+    同连接其他有效记录 `blk-peer/rec-peer-ok` 与出错设备 `blkdev-07` 的下一份
+    有效记录 `rec-next-good` 均 available 且逐字节下载一致，坏记录最终仍 404。
+  - 每轮从服务启动到该轮最后一次下载完成，该轮**单个服务进程**的
+    `VmHWM` 均断言 ≤ 192 MiB（实测约 98–101 MiB）。两轮结论与每轮
+    `{pauseExact, downloaded, hwmBytes, durationMs, badEarly}` 写入
+    `.run/result.json` 的 `blockRounds`；全部 A–E 共 200 项断言在一条
+    `./retest.sh` 内约 12–15 秒完成（预算 80 秒）。
 - **内存**：服务端不缓存整份记录——正文以固定小切片 `writeSync` 写入
-  per-stream spool（显式文件偏移），校验器只保留 6 字节条目头，HTTP 下载
-  用文件流管道。复测通过 `/proc/<pid>/status` 的 `VmHWM` 断言单个服务进程
-  峰值驻留 ≤ 192 MiB（实测见 `.run/result.json` 与控制台 D3 行）。
+  per-stream spool（显式文件偏移），流式帧解析器不整帧累积半开的 4 MiB
+  块，校验器只保留 6 字节条目头，HTTP 下载用文件流管道。复测通过
+  `/proc/<pid>/status` 的 `VmHWM` 断言单个服务进程峰值驻留 ≤ 192 MiB
+  （主场景 D3 与 E 两轮各自独立采样；实测见 `.run/result.json` 与控制台
+  D3 / E-Rx-RSS 行）。
 
 目录结构：
 
 ```
-src/protocol.ts   线协议编解码 + DREC 条目标记
+src/protocol.ts   线协议编解码 + DREC 条目标记 + FrameDecoder/StreamingFrameDecoder
 src/validator.ts  增量条目校验器（O(1) 每流内存）
 src/store.ts      注册表 + spool/archive 布局
-src/server.ts     TCP 上传服务 + HTTP API（单进程双监听）
-test/fixtures.ts  确定性夹具生成器（含 manifest）
+src/server.ts     TCP 上传服务（流式帧路由 + 块越界早判定）+ HTTP API（单进程双监听）
+test/fixtures.ts  确定性夹具生成器（含 manifest，A–D 场景）
 test/uploader.ts  混沌分片 + 多路交错上传客户端
-test/retest.ts    复测编排与逐项断言
+test/blocks.ts    E 场景：64 连接 × ~4MiB 块两轮夹具与同步暂停/续传驱动
+test/retest.ts    复测编排与逐项断言（U/A/B/C/D/E）
 retest.sh         一条复测命令
 ```

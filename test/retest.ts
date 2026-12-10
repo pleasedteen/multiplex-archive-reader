@@ -5,12 +5,18 @@
  *
  * It generates local fixtures, spawns the single Node server process on
  * ephemeral loopback ports, and exercises every requirement:
- *   U  codec/validator fragmentation unit checks
+ *   U  codec/validator fragmentation unit checks (incl. StreamingFrameDecoder)
  *   A  3 controllers x 80 MiB interleaved on ONE connection + mid-upload
  *      queries + byte-exact downloads + RSS cap
  *   B  same-connection isolation: unknown marker, overrun, truncation,
  *      byte-at-a-time fragmentation, slow device stall, disconnect
  *   C  dedicated disconnect: pre-committed record stays downloadable
+ *   E  two-round 64-connection x ~4 MiB block fleet, simultaneous 3 MiB
+ *      pause: live cumulative progress incl. the partial block; round 1
+ *      exact fill (64/64 byte-exact), round 2 one-byte overrun fails before
+ *      the block body (early block-length+ownership detection) while sibling
+ *      records on the bad connection and the errored device's next record
+ *      download byte-exact; per-round single-server VmHWM <= 192 MiB
  *   D  archive layout, registry counts, peak RSS <= 192 MiB, 80 s budget
  *
  * Every assertion prints one `PASS`/`FAIL` line as soon as it completes.
@@ -33,12 +39,24 @@ import {
 } from './uploader';
 import {
   FrameDecoder,
+  StreamingFrameDecoder,
   FrameType,
   parseData,
   encodeData,
   EntryMarker,
 } from '../src/protocol';
 import { EntryStreamValidator } from '../src/validator';
+import {
+  generateBlockFleet,
+  startBlockFleet,
+  uploadCompanions,
+  BLOCK_CONN_COUNT,
+  BLOCK_PAUSE_BYTES,
+  type BlockFleetPlan,
+  type BlockFixture,
+  type FleetHandles,
+  type FleetOutcome,
+} from './blocks';
 
 const MiB = 1024 * 1024;
 const REPO_ROOT = path.join(__dirname, '..', '..');
@@ -222,12 +240,15 @@ function startMemorySampler(pid: number): MemorySampler {
 
 /* ---------------- server lifecycle ---------------- */
 
-function startServer(): Promise<{ tcpPort: number; httpPort: number; child: ChildProcess }> {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const logStream = fs.createWriteStream(LOG_FILE, { flags: 'w' });
+function startServer(
+  dataDir: string = DATA_DIR,
+  logFile: string = LOG_FILE,
+): Promise<{ tcpPort: number; httpPort: number; child: ChildProcess }> {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const logStream = fs.createWriteStream(logFile, { flags: 'w' });
   const child = spawn(
     process.execPath,
-    [path.join(REPO_ROOT, 'dist', 'src', 'server.js'), `--tcp-port=0`, `--http-port=0`, `--data-dir=${DATA_DIR}`],
+    [path.join(REPO_ROOT, 'dist', 'src', 'server.js'), `--tcp-port=0`, `--http-port=0`, `--data-dir=${dataDir}`],
     { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   child.stdout?.on('data', (chunk: Buffer) => logStream.write(chunk));
@@ -350,6 +371,43 @@ function runUnitChecks(): void {
   const vBad = new EntryStreamValidator(badBody.length);
   for (let i = 0; i < badBody.length; i += 1) vBad.feed(badBody.subarray(i, i + 1));
   check('U4', '逐字节碎片下仍能识别无法识别的条目标记', vBad.error?.code === 'unknown-marker', vBad.error?.message ?? 'no error');
+
+  // U5: StreamingFrameDecoder delivers a multi-KiB DATA frame incrementally
+  // with byte-at-a-time feeds and reconstructs the exact payload + header.
+  const bigChunk = Buffer.alloc(5000, 0x5a);
+  const bigFrame = encodeData(909, bigChunk);
+  const sdec = new StreamingFrameDecoder();
+  const payloadParts: Buffer[] = [];
+  let starts = 0;
+  let ends = 0;
+  let startType = -1;
+  let startLen = -1;
+  for (let i = 0; i < bigFrame.length; i += 1) {
+    sdec.feed(Buffer.from([bigFrame[i]]), {
+      onFrameStart: (t, l) => {
+        starts += 1;
+        startType = t;
+        startLen = l;
+      },
+      onPayload: (p) => payloadParts.push(Buffer.from(p)),
+      onFrameEnd: () => {
+        ends += 1;
+      },
+    });
+  }
+  const reconstructed = Buffer.concat(payloadParts);
+  // Payload of a DATA frame = u32 streamId + chunk.
+  const expectedPayload = bigFrame.subarray(5, 4 + startLen);
+  check(
+    'U5',
+    '流式帧解码器逐字节到达时增量还原 DATA 块 (块头长度/归属先于块正文)',
+    starts === 1 && ends === 1 && startType === FrameType.Data &&
+      startLen === 1 + 4 + bigChunk.length &&
+      reconstructed.equals(expectedPayload) &&
+      reconstructed.readUInt32BE(0) === 909 &&
+      reconstructed.subarray(4).equals(bigChunk),
+    `starts=${starts} ends=${ends} frameLen=${startLen} payload=${reconstructed.length}`,
+  );
 }
 
 /* ---------------- scenarios ---------------- */
@@ -635,6 +693,421 @@ async function runScenarioC(manifest: FixtureManifest): Promise<void> {
   await conn.close().catch(() => undefined);
 }
 
+/* ---------------- E: two-round 64-connection block fleet ---------------- */
+
+interface RoundReport {
+  round: number;
+  label: string;
+  ok: boolean;
+  durationMs: number;
+  hwmBytes: number | null;
+  rssPeakBytes: number | null;
+  pauseExact: number;
+  pauseTotal: number;
+  downloaded: number;
+  downloadTotal: number;
+  badEarly: boolean;
+  errors: string[];
+}
+
+const BLOCK_FLEET_DIR = path.join(RUN_DIR, 'block-fleet');
+
+async function waitReceivedExact(
+  device: string,
+  record: string,
+  expected: number,
+  timeoutMs: number,
+): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  let last: unknown = null;
+  while (Date.now() < deadline) {
+    const q = await getRecord(device, record);
+    last = q.json;
+    if (q.status === 200 && q.json?.status === 'receiving' && q.json.receivedBytes === expected) {
+      return q.json;
+    }
+    await sleep(80);
+  }
+  throw new Error(
+    `waitReceivedExact ${device}/${record} expected=${expected} timed out; last=${JSON.stringify(last)}`,
+  );
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`timeout waiting for ${label} after ${ms}ms`)), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function verifyBytes(
+  f: { deviceId: string; recordId: string; size: number; sha256: string },
+  dest: string,
+  checkId: string,
+  label?: string,
+): Promise<boolean> {
+  const r = await downloadToFile(f.deviceId, f.recordId, dest);
+  return check(
+    checkId,
+    label ?? `下载 ${f.deviceId}/${f.recordId} 与打包前正文逐字节一致 (sha256)`,
+    r.httpStatus === 200 && r.size === f.size && r.sha256 === f.sha256,
+    r.httpStatus === 200
+      ? `bytes=${r.size} sha256=${(r.sha256 ?? '').slice(0, 24)}…`
+      : `http=${r.httpStatus} size=${r.size} sha=${r.sha256 ?? '-'} json=${JSON.stringify(r.json ?? {})}`,
+  );
+}
+
+async function runBlockRound(round: 1 | 2, plan: BlockFleetPlan): Promise<RoundReport> {
+  const label = round === 1 ? 'R1 恰好填满' : 'R2 越界一字节';
+  const badIndex = round === 2 ? plan.badIndex : -1;
+  const dataDir = path.join(RUN_DIR, `round${round}-server-data`);
+  const dlDir = path.join(RUN_DIR, `round${round}-downloads`);
+  const logFile = path.join(RUN_DIR, `round${round}-server.log`);
+  fs.mkdirSync(dlDir, { recursive: true });
+
+  const tStart = Date.now();
+  const report: RoundReport = {
+    round,
+    label,
+    ok: false,
+    durationMs: 0,
+    hwmBytes: null,
+    rssPeakBytes: null,
+    pauseExact: 0,
+    pauseTotal: BLOCK_CONN_COUNT - (round === 2 ? 1 : 0),
+    downloaded: 0,
+    downloadTotal: 0,
+    badEarly: false,
+    errors: [],
+  };
+
+  let child: ChildProcess | null = null;
+  let sampler: MemorySampler | null = null;
+  let fleet: FleetHandles | null = null;
+  const prevBase = BASE;
+
+  try {
+    const started = await startServer(dataDir, logFile);
+    child = started.child;
+    BASE = `http://127.0.0.1:${started.httpPort}`;
+    sampler = startMemorySampler(child.pid ?? 0);
+
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      try {
+        const h = await fetch(`${BASE}/healthz`);
+        if (h.ok) break;
+      } catch {
+        /* server still starting */
+      }
+      await sleep(100);
+    }
+    check(
+      `E-R${round}-S`,
+      `${label}: 本轮独立启动单个服务进程 (上传 ${started.tcpPort} / HTTP ${started.httpPort})`,
+      true,
+      `pid=${child.pid}`,
+    );
+
+    fleet = await startBlockFleet(started.tcpPort, plan, badIndex);
+
+    /* ---- Round 2: the +1 record must fail from block length+ownership
+       at the 15-byte block head, before any block payload byte is written. ---- */
+    if (round === 2) {
+      await withTimeout(fleet.badHeadReady, 15_000, 'bad block head');
+      const badDto = await waitStatus(plan.bad.deviceId, plan.bad.recordId, FAILED, 15_000);
+      report.badEarly =
+        badDto.status === 'failed' &&
+        badDto.reason === 'entry-beyond-end' &&
+        /by 1 byte/.test(badDto.detail ?? '');
+      check(
+        'E-R2-EARLY',
+        '越界块仅凭块长+归属即可判定越过记录末尾: 块正文发来前维修端已查到 failed (entry-beyond-end, 越界 1 字节)',
+        report.badEarly,
+        `${badDto.status}/${badDto.reason ?? '-'} :: ${badDto.detail ?? ''}`,
+      );
+      const earlyDl = await downloadToFile(
+        plan.bad.deviceId,
+        plan.bad.recordId,
+        path.join(dlDir, 'early-forbidden.bin'),
+      );
+      check(
+        'E-R2-EARLY-404',
+        '越界记录在块正文发送前即不可下载 (HTTP 404 record-failed)',
+        earlyDl.httpStatus === 404 &&
+          earlyDl.json?.error === 'record-failed' &&
+          earlyDl.json?.reason === 'entry-beyond-end',
+        `http=${earlyDl.httpStatus} error=${earlyDl.json?.error ?? '-'} reason=${earlyDl.json?.reason ?? '-'}`,
+      );
+      // Now let the bad worker stream its 3 MiB (server drains the failed stream).
+      fleet.releaseEarly();
+    }
+
+    /* ---- All 64 workers are parked at exactly 3 MiB of block body. ---- */
+    await withTimeout(fleet.allPaused, 30_000, 'all 64 connections paused at 3 MiB');
+
+    const goodFixtures: BlockFixture[] = plan.blocks.filter((b) => b.index !== badIndex);
+    const progress = await Promise.all(
+      goodFixtures.map(async (b) => {
+        try {
+          const dto = await waitReceivedExact(b.deviceId, b.recordId, b.pauseReceived, 12_000);
+          return { b, dto, err: null as string | null };
+        } catch (err) {
+          return { b, dto: null, err: (err as Error).message };
+        }
+      }),
+    );
+    const exactCount = progress.filter(
+      (p) => p.dto && p.dto.status === 'receiving' && p.dto.receivedBytes === p.b.pauseReceived,
+    ).length;
+    report.pauseExact = exactCount;
+    const sample = progress
+      .slice(0, 3)
+      .map((p) => `${p.b.deviceId}=${p.dto?.receivedBytes ?? '?'}（期望 ${p.b.pauseReceived}）`)
+      .join(' ');
+    check(
+      `E-R${round}-PAUSE-PROGRESS`,
+      `${label}: 64 条连接各传接近 4 MiB 的块、块正文到 3 MiB 同时暂停时，维修端查到累计正文量且含当前块已收部分`,
+      exactCount === goodFixtures.length,
+      `${exactCount}/${goodFixtures.length} 精确 (首条目 ${''}头+6B 块头+${BLOCK_PAUSE_BYTES}B 块正文); 样例 ${sample}` +
+        (progress.find((p) => p.err) ? `; 异常=${progress.find((p) => p.err)!.err}` : ''),
+    );
+
+    const pauseCodes = await Promise.all(
+      goodFixtures.map(async (b) => {
+        const r = await fetch(
+          `${BASE}/api/download?device=${encodeURIComponent(b.deviceId)}&record=${encodeURIComponent(b.recordId)}`,
+        );
+        return r.status;
+      }),
+    );
+    const conflictCount = pauseCodes.filter((c) => c === 409).length;
+    check(
+      `E-R${round}-PAUSE-409`,
+      `${label}: 暂停中的 ${goodFixtures.length} 份记录下载请求一律 409（半成品不可下载）`,
+      conflictCount === goodFixtures.length,
+      `${conflictCount}/${goodFixtures.length} 返回 409`,
+    );
+
+    if (round === 2) {
+      const bp = await getRecord(plan.bad.deviceId, plan.bad.recordId);
+      check(
+        'E-R2-PAUSE-BAD',
+        '3 MiB 暂停点: 越界记录保持 failed，进度查询不会使其复活',
+        bp.status === 200 && bp.json?.status === 'failed' && bp.json?.reason === 'entry-beyond-end',
+        `${bp.json?.status ?? '?'} / ${bp.json?.reason ?? '-'}`,
+      );
+      const pauseBadDl = await downloadToFile(
+        plan.bad.deviceId,
+        plan.bad.recordId,
+        path.join(dlDir, 'pause-forbidden.bin'),
+      );
+      check(
+        'E-R2-PAUSE-BAD-404',
+        '3 MiB 暂停点: 越界记录始终不可下载 (404)',
+        pauseBadDl.httpStatus === 404 && pauseBadDl.json?.reason === 'entry-beyond-end',
+        `http=${pauseBadDl.httpStatus} reason=${pauseBadDl.json?.reason ?? '-'}`,
+      );
+    }
+
+    /* ---- Resume the fleet. ---- */
+    fleet.releasePause();
+    const outcomes: FleetOutcome[] = await withTimeout(fleet.done, 60_000, 'fleet upload finish');
+    const workerErrors = outcomes.filter((o) => o.error);
+    const offsetsOk = outcomes.every((o) => {
+      const bf = o.index === badIndex ? plan.bad : plan.blocks[o.index];
+      return !o.error && o.totalBodySent === bf.actualSize && o.endOffset === bf.actualSize;
+    });
+    check(
+      `E-R${round}-RESUME-WORKERS`,
+      `${label}: 放行续传后 64 个块全部发完，END 结束偏移与实际正文一致`,
+      workerErrors.length === 0 && offsetsOk && outcomes.length === BLOCK_CONN_COUNT,
+      workerErrors.length
+        ? `worker 错误=${workerErrors.slice(0, 2).map((o) => o.error).join(' | ')}`
+        : `64/64 完成，偏移与夹具长度一致`,
+    );
+
+    /* ---- Terminal acceptance. ---- */
+    if (round === 1) {
+      const finals = await Promise.all(
+        plan.blocks.map((b) => waitStatus(b.deviceId, b.recordId, AVAILABLE, 45_000)),
+      );
+      const bad = finals
+        .map((d, i) => ({ d, b: plan.blocks[i] }))
+        .filter(({ d, b }) => d.status !== 'available' || d.size !== b.declaredSize || d.sha256 !== b.sha256);
+      check(
+        'E-R1-AVAILABLE',
+        '恰好填满轮: 64 份接近 4 MiB 的记录续传后全部通过结构+sha256 验收并 available',
+        bad.length === 0,
+        bad.length
+          ? bad.slice(0, 5).map(({ d, b }) => `${b.deviceId}:${d.status}/${d.reason ?? d.size ?? '?'}`).join(' ')
+          : '64/64 available 且 sha256 与夹具一致',
+      );
+    } else {
+      const good = plan.blocks.filter((b) => b.index !== badIndex);
+      const finals = await Promise.all(
+        good.map((b) => waitStatus(b.deviceId, b.recordId, AVAILABLE, 45_000)),
+      );
+      const bad = finals
+        .map((d, i) => ({ d, b: good[i] }))
+        .filter(({ d, b }) => d.status !== 'available' || d.size !== b.declaredSize || d.sha256 !== b.sha256);
+      check(
+        'E-R2-GOOD-AVAILABLE',
+        '越界轮: 其余 63 份有效块续传后全部 available 且摘要一致（记录级失败不株连）',
+        bad.length === 0,
+        bad.length
+          ? bad.slice(0, 6).map(({ d, b }) => `${b.deviceId}:${d.status}/${d.reason ?? ''}`).join(' ')
+          : '63/63 available 且 sha256 与夹具一致',
+      );
+
+      // Same connection: a peer record and the errored device's next record.
+      await uploadCompanions(fleet.badConn!, plan);
+      const peerDto = await waitStatus(plan.peer.deviceId, plan.peer.recordId, AVAILABLE, 30_000);
+      check(
+        'E-R2-PEER-AVAILABLE',
+        '续传后同一连接上的其他有效记录 blk-peer/rec-peer-ok 正常验收',
+        peerDto.status === 'available',
+        `${peerDto.status}/${peerDto.reason ?? ''}`,
+      );
+      const nextDto = await waitStatus(
+        plan.nextAfterBad.deviceId,
+        plan.nextAfterBad.recordId,
+        AVAILABLE,
+        30_000,
+      );
+      check(
+        'E-R2-NEXT-AVAILABLE',
+        '出错设备 blkdev-07 的下一份有效记录 rec-next-good 在同一连接上正常验收',
+        nextDto.status === 'available',
+        `${nextDto.status}/${nextDto.reason ?? ''}`,
+      );
+    }
+
+    /* ---- Byte-exact downloads of every block. ---- */
+    const downloadList: Array<{ bf: BlockFixture; id: string }> =
+      round === 1
+        ? plan.blocks.map((b) => ({ bf: b, id: `E-R1-DL-${String(b.index).padStart(2, '0')}` }))
+        : plan.blocks
+            .filter((b) => b.index !== badIndex)
+            .map((b) => ({ bf: b, id: `E-R2-DL-${String(b.index).padStart(2, '0')}` }));
+    report.downloadTotal = downloadList.length;
+    let downloaded = 0;
+    await Promise.all(
+      downloadList.map(async ({ bf, id }) => {
+        const dest = path.join(dlDir, `${bf.deviceId}__${bf.recordId}__${bf.index}.bin`);
+        const ok = await verifyBytes(
+          { deviceId: bf.deviceId, recordId: bf.recordId, size: bf.actualSize, sha256: bf.sha256 },
+          dest,
+          id,
+        );
+        if (ok) downloaded += 1;
+      }),
+    );
+    report.downloaded = downloaded;
+    check(
+      `E-R${round}-DL-AGG`,
+      `${label}: ${downloadList.length} 份块下载均与打包前正文逐字节一致`,
+      downloaded === downloadList.length,
+      `${downloaded}/${downloadList.length} sha256+长度一致`,
+    );
+
+    if (round === 2) {
+      await verifyBytes(
+        plan.peer,
+        path.join(dlDir, 'peer-ok.bin'),
+        'E-R2-DL-PEER',
+        '同一连接上的其他有效记录 blk-peer/rec-peer-ok 下载逐字节一致',
+      );
+      await verifyBytes(
+        plan.nextAfterBad,
+        path.join(dlDir, 'bad-next-good.bin'),
+        'E-R2-DL-NEXT',
+        '出错设备的下一份有效记录 blkdev-07/rec-next-good 下载逐字节一致',
+      );
+      await expectFailedDownload(
+        plan.bad.deviceId,
+        plan.bad.recordId,
+        'E-R2-BAD-404-FINAL',
+        'entry-beyond-end',
+      );
+    }
+
+    /* ---- Per-round single-process peak RSS (start -> last download). ---- */
+    const sampled = sampler.stop();
+    sampler = null;
+    report.hwmBytes = sampled.hwmBytes;
+    report.rssPeakBytes = sampled.rssPeakBytes;
+    check(
+      `E-R${round}-RSS`,
+      `${label}: 从本轮服务启动到最后一次下载完成，单个服务进程峰值 RSS ≤ 192 MiB`,
+      sampled.hwmBytes <= RSS_LIMIT_BYTES,
+      `VmHWM=${(sampled.hwmBytes / MiB).toFixed(1)} MiB；/proc 采样峰值=${(sampled.rssPeakBytes / MiB).toFixed(1)} MiB；上限=192 MiB`,
+    );
+    report.ok = true;
+  } catch (err) {
+    report.errors.push((err as Error).stack ?? String(err));
+    check(`E-R${round}-FATAL`, `${label} 轮次执行抛出异常`, false, (err as Error).stack ?? String(err));
+  } finally {
+    if (sampler) {
+      try {
+        const sampled = sampler.stop();
+        report.hwmBytes = sampled.hwmBytes;
+        report.rssPeakBytes = sampled.rssPeakBytes;
+      } catch {
+        /* ignore */
+      }
+    }
+    if (fleet) {
+      await Promise.all(fleet.conns.map((c) => c.close().catch(() => undefined)));
+    }
+    if (child) await stopServer(child);
+    BASE = prevBase;
+    report.durationMs = Date.now() - tStart;
+  }
+  return report;
+}
+
+async function runScenarioE(): Promise<RoundReport[]> {
+  const plan = generateBlockFleet(BLOCK_FLEET_DIR);
+  const blockEntryBytes = 6 + plan.blocks[0].payloadBytes;
+  const e0Ok =
+    plan.blocks.length === BLOCK_CONN_COUNT &&
+    blockEntryBytes >= 4 * MiB - 256 &&
+    blockEntryBytes <= 4 * MiB &&
+    plan.blocks.every((b) => b.actualSize === b.declaredSize) &&
+    plan.bad.actualSize === plan.bad.declaredSize + 1 &&
+    plan.peer.size === 128 * 1024 &&
+    plan.nextAfterBad.size === 256 * 1024;
+  check(
+    'E0',
+    '两轮块夹具已生成: 64 份接近 4 MiB 的恰好填满块(块条目≈4MiB-64B) + 1 份越界一字节变体 + 同连接陪伴/后续记录',
+    e0Ok,
+    `块条目=${blockEntryBytes}B (${(blockEntryBytes / MiB).toFixed(4)}MiB) 整记录=${plan.blocks[0].actualSize}B; bad=${plan.bad.actualSize}B declared=${plan.bad.declaredSize}(+1); peer=${plan.peer.size} next=${plan.nextAfterBad.size}`,
+  );
+
+  const r1 = await runBlockRound(1, plan);
+  const r2 = await runBlockRound(2, plan);
+  const reports = [r1, r2];
+
+  process.stdout.write('\n── E 两轮对照结论 ─────────────────────────────────────\n');
+  for (const r of reports) {
+    process.stdout.write(
+      `  ${r.label}: ok=${r.ok} 暂停进度精确=${r.pauseExact}/${r.pauseTotal} ` +
+        `下载一致=${r.downloaded}/${r.downloadTotal}` +
+        (r.round === 2 ? ` 坏记录块正文前早失败=${r.badEarly}` : '') +
+        ` RSS HWM=${r.hwmBytes !== null ? (r.hwmBytes / MiB).toFixed(1) : '?'}MiB 耗时=${(r.durationMs / 1000).toFixed(1)}s\n`,
+    );
+    if (r.errors.length) process.stdout.write(`    errors: ${r.errors.join(' | ').slice(0, 500)}\n`);
+  }
+  check(
+    'E-BUDGET',
+    '一条复测命令的两轮场景在 80 秒总预算内完成（含既有 A–D 场景）',
+    Date.now() - t0 < BUDGET_MS,
+    `harness 总耗时=${((Date.now() - t0) / 1000).toFixed(1)}s / 预算 80s`,
+  );
+  return reports;
+}
+
 /* ---------------- main ---------------- */
 
 async function main(): Promise<number> {
@@ -661,6 +1134,7 @@ async function main(): Promise<number> {
   let child: ChildProcess | null = null;
   let sampler: MemorySampler | null = null;
   let mem: { rssPeakBytes: number; hwmBytes: number } | null = null;
+  let blockRounds: RoundReport[] = [];
 
   try {
     const started = await startServer();
@@ -734,6 +1208,10 @@ async function main(): Promise<number> {
         `harness 总耗时=${(elapsedMs / 1000).toFixed(1)}s (预算 80s; 不含 tsc 构建)`,
       );
     });
+
+    await runSection('E', '两轮对照: 64 连接 × 接近 4MiB 块 / 3MiB 同时暂停 / 越界 1 字节早失败 / 续传逐字节下载', async () => {
+      blockRounds = await runScenarioE();
+    });
   } catch (err) {
     check('FATAL', '复测启动/主流程失败', false, (err as Error).stack ?? String(err));
   } finally {
@@ -748,6 +1226,7 @@ async function main(): Promise<number> {
     pass: passCount,
     fail: failCount,
     memory: mem ? { rssPeakBytes: mem.rssPeakBytes, hwmBytes: mem.hwmBytes } : null,
+    blockRounds,
     items,
   };
   fs.writeFileSync(RESULT_FILE, `${JSON.stringify(summary, null, 2)}\n`, 'utf8');

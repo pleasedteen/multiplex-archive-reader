@@ -21,14 +21,13 @@ import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 
 import {
-  FrameDecoder,
+  StreamingFrameDecoder,
   FrameType,
   ProtocolError,
   PROTOCOL_VERSION,
   MAX_RECORD_BYTES,
   isValidId,
   parseBegin,
-  parseData,
   parseEnd,
   parseAbort,
   type DecodedFrame,
@@ -53,10 +52,31 @@ interface StreamCtx {
   state: 'active' | 'failed' | 'committed';
 }
 
+/** Incremental routing state for one DATA frame (its payload streams). */
+interface DataFrameRoute {
+  /** Total record-body bytes carried by this DATA frame (frameLen - 1 type - 4 streamId). */
+  blockBytes: number;
+  /** Accumulated first four payload bytes (the streamId). */
+  idBytes: Buffer;
+  streamId: number | null;
+  ctx: StreamCtx | null;
+}
+
+/** Per-frame assembly state for the streaming decoder. Control frames are
+ *  accumulated whole; DATA frames are routed to their stream incrementally. */
+interface FrameAssembly {
+  type: number;
+  frameLen: number;
+  payloadParts: Buffer[];
+  payloadLen: number;
+  data: DataFrameRoute | null;
+}
+
 interface ConnCtx {
   id: number;
   socket: net.Socket;
-  decoder: FrameDecoder;
+  decoder: StreamingFrameDecoder;
+  frame: FrameAssembly | null;
   streams: Map<number, StreamCtx>;
   closed: boolean;
 }
@@ -120,7 +140,8 @@ export class ArchiveServer {
     const conn: ConnCtx = {
       id: ++this.connSeq,
       socket,
-      decoder: new FrameDecoder(),
+      decoder: new StreamingFrameDecoder(),
+      frame: null,
       streams: new Map(),
       closed: false,
     };
@@ -128,7 +149,11 @@ export class ArchiveServer {
 
     socket.on('data', (chunk: Buffer) => {
       try {
-        conn.decoder.feed(chunk, (frame) => this.onFrame(conn, frame));
+        conn.decoder.feed(chunk, {
+          onFrameStart: (type, frameLen) => this.onFrameStart(conn, type, frameLen),
+          onPayload: (part) => this.onFramePayload(conn, part),
+          onFrameEnd: () => this.onFrameEnd(conn),
+        });
       } catch (err) {
         this.log(`[tcp] conn=${conn.id} framing/protocol error: ${(err as Error).message}`);
         this.destroyConnection(conn);
@@ -168,7 +193,55 @@ export class ArchiveServer {
     );
   }
 
-  private onFrame(conn: ConnCtx, frame: DecodedFrame): void {
+  /* -------------------------------------------------------------- */
+  /* Streaming frame routing                                          */
+  /* -------------------------------------------------------------- */
+
+  private onFrameStart(conn: ConnCtx, type: number, frameLen: number): void {
+    conn.frame = {
+      type,
+      frameLen,
+      payloadParts: [],
+      payloadLen: 0,
+      // DATA payload is u32 streamId + record body; the body size carried by
+      // this whole block is known immediately from the frame length.
+      data:
+        type === FrameType.Data
+          ? { blockBytes: frameLen - 1 - 4, idBytes: Buffer.alloc(0), streamId: null, ctx: null }
+          : null,
+    };
+  }
+
+  private onFramePayload(conn: ConnCtx, part: Buffer): void {
+    const frame = conn.frame;
+    if (!frame) throw new ProtocolError('frame payload before frame header');
+    if (frame.type === FrameType.Data && frame.data) {
+      this.onDataPayload(conn, frame, part);
+      return;
+    }
+    frame.payloadParts.push(part);
+    frame.payloadLen += part.length;
+  }
+
+  private onFrameEnd(conn: ConnCtx): void {
+    const frame = conn.frame;
+    conn.frame = null;
+    if (!frame) return;
+
+    if (frame.type === FrameType.Data) {
+      // DATA bytes were streamed straight to the owning stream as they
+      // arrived; only verify the mandatory 4-byte streamId was present.
+      if (!frame.data || frame.data.streamId === null) {
+        throw new ProtocolError('truncated DATA payload (missing streamId)');
+      }
+      return;
+    }
+
+    const payload = Buffer.concat(frame.payloadParts, frame.payloadLen);
+    this.dispatchFrame(conn, { type: frame.type, payload });
+  }
+
+  private dispatchFrame(conn: ConnCtx, frame: DecodedFrame): void {
     switch (frame.type) {
       case FrameType.Hello: {
         const version = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 0;
@@ -180,9 +253,6 @@ export class ArchiveServer {
       case FrameType.Begin:
         this.onBegin(conn, frame.payload);
         return;
-      case FrameType.Data:
-        this.onData(conn, frame.payload);
-        return;
       case FrameType.End:
         this.onEnd(conn, frame.payload);
         return;
@@ -191,6 +261,78 @@ export class ArchiveServer {
         return;
       default:
         throw new ProtocolError(`unknown frame type 0x${frame.type.toString(16)}`);
+    }
+  }
+
+  /**
+   * Incremental DATA handling. The first four payload bytes name the
+   * connection-local stream (ownership); once they are parsed the block's
+   * total body length is known from the frame header, so a block that would
+   * cross the record's declared end is failed BEFORE its body bytes are fed.
+   * Bytes that arrive for an already-failed/committed stream are drained so
+   * the shared connection stays in framing sync.
+   */
+  private onDataPayload(conn: ConnCtx, frame: FrameAssembly, chunk: Buffer): void {
+    const route = frame.data!;
+    let body = chunk;
+
+    if (route.streamId === null) {
+      const need = 4 - route.idBytes.length;
+      const take = Math.min(need, body.length);
+      if (take > 0) {
+        const prefix = body.subarray(0, take);
+        route.idBytes =
+          route.idBytes.length === 0 ? Buffer.from(prefix) : Buffer.concat([route.idBytes, prefix]);
+        body = body.subarray(take);
+      }
+      if (route.idBytes.length < 4) return; // streamId spans reads
+
+      const streamId = route.idBytes.readUInt32BE(0);
+      route.streamId = streamId;
+      const ctx = conn.streams.get(streamId);
+      if (!ctx) throw new ProtocolError(`DATA frame for unknown streamId ${streamId}`);
+      route.ctx = ctx;
+
+      if (ctx.state === 'active' && ctx.received + route.blockBytes > ctx.declaredLength) {
+        const overBy = ctx.received + route.blockBytes - ctx.declaredLength;
+        this.failStream(
+          ctx,
+          'entry-beyond-end',
+          `DATA block for ${ctx.deviceId}/${ctx.recordId} carries ${route.blockBytes} body bytes; ` +
+            `cumulative ${ctx.received + route.blockBytes} would reach past declared record end ` +
+            `${ctx.declaredLength} by ${overBy} byte(s) — determined from block length and stream ` +
+            `ownership before the block body was processed`,
+        );
+      }
+    }
+
+    if (body.length === 0) return;
+    const ctx = route.ctx;
+    if (!ctx) return;
+    if (ctx.state !== 'active') return; // failed/committed: drain remaining block bytes
+    this.writeDataBody(ctx, body);
+  }
+
+  /** Persist + account + validate one incremental slice of a record body. */
+  private writeDataBody(ctx: StreamCtx, chunk: Buffer): void {
+    if (chunk.length === 0) return;
+    try {
+      fs.writeSync(ctx.fd, chunk, 0, chunk.length, ctx.filePos);
+    } catch (err) {
+      this.failStream(ctx, 'spool-write-error', (err as Error).message);
+      return;
+    }
+    ctx.filePos += chunk.length;
+    ctx.hasher.update(chunk);
+    ctx.received += chunk.length;
+    // Updated per arriving slice — including the partial current block — so
+    // the repair console sees live cumulative progress during a mid-block
+    // pause even while the enclosing transport frame is still open.
+    this.store.touchProgress(ctx.rec, ctx.received);
+
+    ctx.validator.feed(chunk);
+    if (ctx.validator.error) {
+      this.failStream(ctx, ctx.validator.error.code, ctx.validator.error.message);
     }
   }
 
@@ -246,34 +388,6 @@ export class ArchiveServer {
       `[record] BEGIN conn=${conn.id} stream=${msg.streamId} ${msg.deviceId}/${msg.recordId} ` +
         `declared=${msg.declaredLength} sha256=${msg.sha256.toString('hex').slice(0, 16)}…`,
     );
-  }
-
-  private onData(conn: ConnCtx, payload: Buffer): void {
-    const { streamId, chunk } = parseData(payload);
-    const ctx = conn.streams.get(streamId);
-    if (!ctx) throw new ProtocolError(`DATA frame for unknown streamId ${streamId}`);
-
-    // A stream that already failed is drained: its remaining frames are
-    // discarded so the shared connection stays in framing sync and sibling
-    // streams (other devices, later records) keep working.
-    if (ctx.state !== 'active') return;
-    if (chunk.length === 0) return;
-
-    try {
-      fs.writeSync(ctx.fd, chunk, 0, chunk.length, ctx.filePos);
-    } catch (err) {
-      this.failStream(ctx, 'spool-write-error', (err as Error).message);
-      return;
-    }
-    ctx.filePos += chunk.length;
-    ctx.hasher.update(chunk);
-    ctx.received += chunk.length;
-    this.store.touchProgress(ctx.rec, ctx.received);
-
-    ctx.validator.feed(chunk);
-    if (ctx.validator.error) {
-      this.failStream(ctx, ctx.validator.error.code, ctx.validator.error.message);
-    }
   }
 
   private onEnd(conn: ConnCtx, payload: Buffer): void {

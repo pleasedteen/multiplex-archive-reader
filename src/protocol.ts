@@ -208,6 +208,101 @@ export class FrameDecoder {
 }
 
 /* ------------------------------------------------------------------ */
+/* Streaming frame decoder (incremental payload delivery)              */
+/* ------------------------------------------------------------------ */
+
+export interface StreamFrameSink {
+  /**
+   * Called once as soon as the 4-byte length prefix and the type byte of a
+   * frame have been parsed. `frameLen` is the u32 length-prefix field
+   * (type byte + payload bytes), so the total payload size is frameLen - 1.
+   * The frame's body has NOT been delivered yet at this point.
+   */
+  onFrameStart(type: number, frameLen: number): void;
+  /**
+   * Delivers a slice of the frame payload (everything after the type byte),
+   * in order, with arbitrary boundaries. A single frame produces zero or
+   * more callbacks; payload bytes are never accumulated by the decoder beyond
+   * the current feed chunk.
+   */
+  onPayload(chunk: Buffer): void;
+  /** Called exactly once after all frameLen - 1 payload bytes were delivered. */
+  onFrameEnd(): void;
+}
+
+/**
+ * Streaming variant of {@link FrameDecoder} that exposes frame payload bytes
+ * as they arrive instead of waiting for the whole frame. This is what lets
+ * the server account (and persist) the already-received prefix of a multi-MiB
+ * DATA block while the uploader is paused mid-block, and decide early whether
+ * a block's declared length + stream ownership already crosses the record
+ * end — before the block body finishes (or even starts) arriving.
+ *
+ * The parser keeps only the unconsumed tail of the latest feed plus at most
+ * a 4-byte length prefix, so a paused 4 MiB frame does not retain 4 MiB per
+ * connection in the server process.
+ */
+export class StreamingFrameDecoder {
+  private rx: Buffer = Buffer.alloc(0);
+  private phase: 'length' | 'frame' = 'length';
+  private frameLen = 0;
+  private frameRemaining = 0;
+  private typeConsumed = false;
+
+  feed(chunk: Buffer, sink: StreamFrameSink): void {
+    if (chunk.length === 0) return;
+    this.rx = this.rx.length === 0 ? chunk : Buffer.concat([this.rx, chunk]);
+
+    for (;;) {
+      if (this.phase === 'length') {
+        if (this.rx.length < 4) return;
+        this.frameLen = this.rx.readUInt32BE(0);
+        if (this.frameLen < 1 || this.frameLen > MAX_FRAME_LEN) {
+          throw new ProtocolError(`illegal frame length ${this.frameLen}`);
+        }
+        this.rx = this.rx.subarray(4);
+        this.frameRemaining = this.frameLen; // includes the type byte
+        this.typeConsumed = false;
+        this.phase = 'frame';
+      }
+
+      // Consume the single type byte first and announce the frame header.
+      if (!this.typeConsumed) {
+        if (this.rx.length === 0) return;
+        const type = this.rx.readUInt8(0);
+        this.rx = this.rx.subarray(1);
+        this.frameRemaining -= 1;
+        this.typeConsumed = true;
+        sink.onFrameStart(type, this.frameLen);
+      }
+
+      // Deliver as many payload bytes as are currently available.
+      if (this.frameRemaining > 0) {
+        if (this.rx.length === 0) return;
+        const take = Math.min(this.rx.length, this.frameRemaining);
+        const payloadPart = this.rx.subarray(0, take);
+        this.rx = this.rx.subarray(take);
+        this.frameRemaining -= take;
+        sink.onPayload(payloadPart);
+      }
+
+      if (this.frameRemaining === 0) {
+        sink.onFrameEnd();
+        this.phase = 'length';
+        this.typeConsumed = false;
+        // Loop to parse the next frame already present in `this.rx`.
+        continue;
+      }
+      return; // waiting for the rest of this frame
+    }
+  }
+
+  get bufferedBytes(): number {
+    return this.rx.length;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Payload parsing (server side)                                       */
 /* ------------------------------------------------------------------ */
 
