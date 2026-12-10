@@ -208,6 +208,176 @@ export class FrameDecoder {
 }
 
 /* ------------------------------------------------------------------ */
+/* Incremental frame streaming (large-block mid-flight visibility)     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Events emitted by {@link IncrementalFrameDecoder}.
+ *
+ * Control frames (HELLO/BEGIN/END/ABORT) are small and are delivered whole
+ * via `onFrame` once their payload is assembled. A DATA frame is different:
+ * its payload is `u32 streamId + body`, and a single DATA frame may be close
+ * to the 4 MiB wire cap. Instead of accumulating that whole frame (which
+ * would pin ~4 MiB per stalled connection and break the 64-connection /
+ * 192 MiB RSS budget), the decoder parses the 4-byte streamId and then
+ * streams every newly arrived BODY SLICE through `onDataBody` immediately —
+ * even while the frame tail is still in transit. The server writes each
+ * slice to the spool file, hashes it and feeds the entry validator at once,
+ * so `receivedBytes` and `lastValidEntryEnd` are queryable mid-block.
+ *
+ * Implementations must not retain the `chunk` Buffer passed to
+ * `onDataBody` after the callback returns (it is a view into the incoming
+ * socket chunk).
+ */
+export interface IncrementalFrameEvents {
+  /** A complete non-DATA frame (type byte + full payload). */
+  onFrame(type: number, payload: Buffer): void;
+  /** The DATA frame's 4-byte streamId has been parsed. */
+  onDataStart(streamId: number): void;
+  /** A slice of the DATA record body, in wire order, possibly mid-frame. */
+  onDataBody(streamId: number, chunk: Buffer): void;
+  /** The DATA frame's declared payload (streamId + body) is complete. */
+  onDataEnd(streamId: number): void;
+}
+
+type IncStage = 'len' | 'type' | 'payload';
+
+export class IncrementalFrameDecoder {
+  private readonly lenBuf = Buffer.alloc(4);
+  private lenGot = 0;
+  private stage: IncStage = 'len';
+
+  private frameLen = 0; // u32 BE value: counts the type byte + payload
+  private frameType = 0;
+  private payloadLen = 0; // frameLen - 1 (bytes after the type byte)
+  private payloadGot = 0;
+
+  /** Accumulated payload for small control frames only. */
+  private ctrl: Buffer | null = null;
+  private ctrlGot = 0;
+
+  /** Accumulated 4-byte streamId prefix of a DATA frame. */
+  private readonly idBuf = Buffer.alloc(4);
+  private idGot = 0;
+  private dataStreamId = 0;
+
+  /** Number of bytes currently retained in fixed/small assembly buffers. */
+  get bufferedBytes(): number {
+    let n = this.lenGot;
+    if (this.stage === 'payload' && this.ctrl) n += this.ctrlGot;
+    if (this.stage === 'payload' && this.frameType === FrameType.Data) n += this.idGot;
+    return n;
+  }
+
+  feed(chunk: Buffer, ev: IncrementalFrameEvents): void {
+    let off = 0;
+    while (off < chunk.length) {
+      if (this.stage === 'len') {
+        const take = Math.min(4 - this.lenGot, chunk.length - off);
+        chunk.copy(this.lenBuf, this.lenGot, off, off + take);
+        this.lenGot += take;
+        off += take;
+        if (this.lenGot < 4) return; // need more length-prefix bytes
+
+        this.frameLen = this.lenBuf.readUInt32BE(0);
+        if (this.frameLen < 1 || this.frameLen > MAX_FRAME_LEN) {
+          throw new ProtocolError(`illegal frame length ${this.frameLen}`);
+        }
+        this.payloadLen = this.frameLen - 1;
+        this.payloadGot = 0;
+        this.ctrl = null;
+        this.ctrlGot = 0;
+        this.idGot = 0;
+        this.stage = 'type';
+        // Continue in the same iteration to consume the type byte if present.
+      } else if (this.stage === 'type') {
+        this.frameType = chunk[off];
+        off += 1;
+        this.payloadGot = 0;
+
+        if (this.frameType === FrameType.Data) {
+          // streamId prefix is assembled in idBuf; body slices stream through.
+          this.idGot = 0;
+          this.stage = 'payload';
+        } else {
+          // Control frame: bounded by MAX_FRAME_LEN and in practice tiny.
+          this.ctrl = Buffer.allocUnsafe(this.payloadLen);
+          this.ctrlGot = 0;
+          this.stage = 'payload';
+        }
+      } else {
+        const remaining = this.payloadLen - this.payloadGot;
+        const take = Math.min(remaining, chunk.length - off);
+        if (take <= 0) {
+          this.finishFrame(ev);
+          continue;
+        }
+
+        if (this.frameType === FrameType.Data) {
+          this.consumeDataPayload(chunk, off, take, ev);
+        } else if (this.ctrl) {
+          chunk.copy(this.ctrl, this.ctrlGot, off, off + take);
+          this.ctrlGot += take;
+        }
+        this.payloadGot += take;
+        off += take;
+
+        if (this.payloadGot === this.payloadLen) {
+          this.finishFrame(ev);
+        }
+      }
+    }
+  }
+
+  private consumeDataPayload(
+    chunk: Buffer,
+    off: number,
+    len: number,
+    ev: IncrementalFrameEvents,
+  ): void {
+    let p = off;
+    let end = off + len;
+
+    // First come the 4 streamId bytes (may straddle reads).
+    if (this.idGot < 4) {
+      const need = 4 - this.idGot;
+      const take = Math.min(need, end - p);
+      chunk.copy(this.idBuf, this.idGot, p, p + take);
+      this.idGot += take;
+      p += take;
+      if (this.idGot === 4) {
+        this.dataStreamId = this.idBuf.readUInt32BE(0);
+        ev.onDataStart(this.dataStreamId);
+      } else {
+        return; // still assembling streamId; no body bytes yet
+      }
+    }
+
+    if (p < end) {
+      ev.onDataBody(this.dataStreamId, chunk.subarray(p, end));
+    }
+  }
+
+  private finishFrame(ev: IncrementalFrameEvents): void {
+    if (this.frameType === FrameType.Data) {
+      ev.onDataEnd(this.dataStreamId);
+    } else if (this.ctrl) {
+      const payload = this.ctrl.subarray(0, this.ctrlGot);
+      ev.onFrame(this.frameType, payload);
+    }
+    // Reset for the next frame.
+    this.stage = 'len';
+    this.lenGot = 0;
+    this.ctrl = null;
+    this.ctrlGot = 0;
+    this.idGot = 0;
+    this.frameType = 0;
+    this.payloadLen = 0;
+    this.payloadGot = 0;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Payload parsing (server side)                                       */
 /* ------------------------------------------------------------------ */
 

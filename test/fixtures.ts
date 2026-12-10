@@ -55,6 +55,224 @@ export interface FixtureManifest {
   fixtureDir: string;
   targetBigBytes: number;
   fixtures: FixtureEntry[];
+  /** E scenario: 64 near-4 MiB single-block connections. */
+  e?: EManifest;
+}
+
+/* ------------------------------------------------------------------ */
+/* E scenario fixtures: 64 connections × one near-4 MiB block         */
+/* ------------------------------------------------------------------ */
+
+export const E_CONNECTION_COUNT = 64;
+export const E_GOOD_COUNT = 56;
+export const E_BAD_MARKER_COUNT = 4;
+export const E_BAD_OVERRUN_COUNT = 4;
+
+/**
+ * Each E block body is exactly 4 MiB − 1 KiB. Its encoded DATA frame adds
+ * 9 wire bytes (u32 length + u8 type + u32 streamId), so frameLen =
+ * body + 5 stays under MAX_FRAME_LEN (4 MiB) and the block is "near 4 MiB".
+ * (Literal MiB here because the shared `MiB` constant is declared below.)
+ */
+export const E_BLOCK_BODY_BYTES = 4 * 1024 * 1024 - 1024;
+
+/**
+ * Coordinated stall point expressed as BODY bytes already sent inside the
+ * single DATA frame (the client writes `E_FRAME_PREFIX_BYTES = 9 + this`
+ * frame bytes and stops mid-frame). ~2 MiB + an odd offset so the cutoff
+ * lands inside a 64 KiB blob payload rather than on an entry boundary.
+ */
+export const E_STALL_BODY_OFFSET = 2 * 1024 * 1024 + 12345;
+export const E_FRAME_OVERHEAD_BYTES = 9; // 4 length prefix + 1 type + 4 streamId
+export const E_FRAME_PREFIX_BYTES = E_FRAME_OVERHEAD_BYTES + E_STALL_BODY_OFFSET;
+export const E_BLOB_PAYLOAD = 64 * 1024;
+
+export type EBlockKind = 'good' | 'unknown-marker' | 'entry-beyond-end';
+
+export interface EBlockSpec {
+  /** Connection index 0..63; one block per connection. */
+  index: number;
+  kind: EBlockKind;
+  /** Connection-local stream id (unique on that connection). */
+  streamId: number;
+  deviceId: string;
+  recordId: string;
+  /** Path relative to the E fixture directory. */
+  file: string;
+  size: number;
+  sha256: string;
+  seed: number;
+}
+
+export interface EManifest {
+  format: 'drec-e-fixture-manifest-v1';
+  generatedAt: string;
+  /** Absolute directory containing the `blocks/` and `follow/` trees. */
+  fixtureDir: string;
+  blockBodyBytes: number;
+  stallBodyOffset: number;
+  framePrefixBytes: number;
+  counts: { connections: number; good: number; 'unknown-marker': number; 'entry-beyond-end': number };
+  blocks: EBlockSpec[];
+  /** Small valid records uploaded on selected resumed connections. */
+  followUps: FixtureEntry[];
+}
+
+/** Append deterministic raw filler until the body reaches exactly target. */
+function fillRawToSize(bf: BodyFile, target: number, seed: number): void {
+  const pattern = makePattern(seed);
+  while (bf.pos < target) {
+    const n = Math.min(pattern.length, target - bf.pos);
+    bf.write(pattern.subarray(0, n));
+  }
+  if (bf.pos !== target) throw new Error(`fillRawToSize overshoot ${bf.pos} > ${target}`);
+}
+
+/** E block carrying an unrecognized marker shortly after a good 128 KiB blob. */
+function buildEUnknownMarkerBlock(absPath: string, seed: number): { size: number; sha256: string } {
+  const bf = new BodyFile(absPath);
+  bf.entry(
+    EntryMarker.RecordHeader,
+    Buffer.from(JSON.stringify({ format: 'drec-body-v1', e: 'unknown-marker', seed }), 'utf8'),
+  );
+  writeBlobEntry(bf, 128 * 1024, makePattern(seed));
+  // The faulting header sits well inside the coordinated stall prefix.
+  bf.entry(0xbEEF, Buffer.alloc(32, 0x5a));
+  fillRawToSize(bf, E_BLOCK_BODY_BYTES, seed + 0x100);
+  return bf.finish();
+}
+
+/** E block whose known-marker header declares an extent past the record end. */
+function buildEOverrunBlock(absPath: string, seed: number): { size: number; sha256: string } {
+  const bf = new BodyFile(absPath);
+  bf.entry(
+    EntryMarker.RecordHeader,
+    Buffer.from(JSON.stringify({ format: 'drec-body-v1', e: 'entry-beyond-end', seed }), 'utf8'),
+  );
+  writeBlobEntry(bf, 128 * 1024, makePattern(seed));
+  // DiagBlob header claims 32 MiB of payload; the whole record is ~4 MiB.
+  const lying = Buffer.alloc(6);
+  lying.writeUInt16BE(EntryMarker.DiagBlob, 0);
+  lying.writeUInt32BE(0x02000000, 2); // 33,554,432
+  bf.write(lying);
+  bf.write(Buffer.alloc(32, 0x77));
+  fillRawToSize(bf, E_BLOCK_BODY_BYTES, seed + 0x200);
+  return bf.finish();
+}
+
+/**
+ * Generate the E scenario tree under `eDir`: 64 near-4 MiB blocks (56 good,
+ * 4 unknown-marker, 4 entry-beyond-end) plus 9 small same-connection
+ * follow-up records.
+ */
+export function generateEFixtures(eDir: string): EManifest {
+  fs.rmSync(eDir, { recursive: true, force: true });
+  fs.mkdirSync(eDir, { recursive: true });
+
+  const blocks: EBlockSpec[] = [];
+  const addBlock = (b: EBlockSpec): void => {
+    blocks.push(b);
+  };
+
+  for (let i = 0; i < E_GOOD_COUNT; i += 1) {
+    const deviceId = `e-good-${String(i).padStart(2, '0')}`;
+    const rel = path.join('blocks', 'good', `${deviceId}__block.drec`);
+    const abs = path.join(eDir, rel);
+    const seed = 0xe000 + i;
+    const r = buildExactValidRecord(abs, E_BLOCK_BODY_BYTES, deviceId, 'block', seed, E_BLOB_PAYLOAD);
+    addBlock({
+      index: i,
+      kind: 'good',
+      streamId: 1000 + i,
+      deviceId,
+      recordId: 'block',
+      file: rel,
+      size: r.size,
+      sha256: r.sha256,
+      seed,
+    });
+  }
+
+  for (let j = 0; j < E_BAD_MARKER_COUNT; j += 1) {
+    const index = E_GOOD_COUNT + j;
+    const deviceId = `e-bad-marker-${j}`;
+    const rel = path.join('blocks', 'bad', `${deviceId}__block.drec`);
+    const abs = path.join(eDir, rel);
+    const seed = 0xe100 + j;
+    const r = buildEUnknownMarkerBlock(abs, seed);
+    addBlock({
+      index,
+      kind: 'unknown-marker',
+      streamId: 1000 + index,
+      deviceId,
+      recordId: 'block',
+      file: rel,
+      size: r.size,
+      sha256: r.sha256,
+      seed,
+    });
+  }
+
+  for (let j = 0; j < E_BAD_OVERRUN_COUNT; j += 1) {
+    const index = E_GOOD_COUNT + E_BAD_MARKER_COUNT + j;
+    const deviceId = `e-bad-over-${j}`;
+    const rel = path.join('blocks', 'bad', `${deviceId}__block.drec`);
+    const abs = path.join(eDir, rel);
+    const seed = 0xe200 + j;
+    const r = buildEOverrunBlock(abs, seed);
+    addBlock({
+      index,
+      kind: 'entry-beyond-end',
+      streamId: 1000 + index,
+      deviceId,
+      recordId: 'block',
+      file: rel,
+      size: r.size,
+      sha256: r.sha256,
+      seed,
+    });
+  }
+
+  // Small valid follow-up records reusing selected stalled connections:
+  // one on the first good connection, one on every bad connection's device.
+  const followUps: FixtureEntry[] = [];
+  const addFollow = (deviceId: string, recordId: string, rel: string, bytes: number, seed: number): void => {
+    const r = buildExactValidRecord(path.join(eDir, rel), bytes, deviceId, recordId, seed, 32 * 1024);
+    followUps.push({
+      deviceId,
+      recordId,
+      file: rel,
+      size: r.size,
+      sha256: r.sha256,
+      kind: 'valid-small',
+    });
+  };
+  addFollow('e-good-00', 'e-follow', path.join('follow', 'e-good-00__e-follow.drec'), 128 * 1024, 0xef00);
+  for (let j = 0; j < E_BAD_MARKER_COUNT; j += 1) {
+    addFollow(`e-bad-marker-${j}`, 'good-after', path.join('follow', `e-bad-marker-${j}__good-after.drec`), 128 * 1024, 0xef10 + j);
+  }
+  for (let j = 0; j < E_BAD_OVERRUN_COUNT; j += 1) {
+    addFollow(`e-bad-over-${j}`, 'good-after', path.join('follow', `e-bad-over-${j}__good-after.drec`), 128 * 1024, 0xef20 + j);
+  }
+
+  const manifest: EManifest = {
+    format: 'drec-e-fixture-manifest-v1',
+    generatedAt: new Date().toISOString(),
+    fixtureDir: eDir,
+    blockBodyBytes: E_BLOCK_BODY_BYTES,
+    stallBodyOffset: E_STALL_BODY_OFFSET,
+    framePrefixBytes: E_FRAME_PREFIX_BYTES,
+    counts: {
+      connections: E_CONNECTION_COUNT,
+      good: E_GOOD_COUNT,
+      'unknown-marker': E_BAD_MARKER_COUNT,
+      'entry-beyond-end': E_BAD_OVERRUN_COUNT,
+    },
+    blocks,
+    followUps,
+  };
+  fs.writeFileSync(path.join(eDir, 'e-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  return manifest;
 }
 
 const MiB = 1024 * 1024;
@@ -133,6 +351,9 @@ function writeBlobEntry(bf: BodyFile, payloadLength: number, pattern: Buffer): v
 /**
  * Build a fully valid DREC body of EXACTLY targetSize bytes:
  * RECORD_HEADER entry + N DIAG_BLOB entries + RECORD_FOOTER entry.
+ * `blockPayload` is the payload size of each full DIAG_BLOB entry (the
+ * headline 80 MiB fixtures use 1 MiB; the E scenario uses 64 KiB so entry
+ * boundaries are fine-grained mid-block).
  */
 function buildExactValidRecord(
   absPath: string,
@@ -140,6 +361,7 @@ function buildExactValidRecord(
   deviceId: string,
   recordId: string,
   seed: number,
+  blockPayload: number = 1024 * 1024,
 ): { size: number; sha256: string } {
   const bf = new BodyFile(absPath);
   const headerPayload = Buffer.from(
@@ -166,7 +388,7 @@ function buildExactValidRecord(
   if (bulk < 6) throw new Error(`targetSize ${targetSize} too small for entries`);
 
   const pattern = makePattern(seed);
-  const BLOCK_PAYLOAD = 1024 * 1024; // 1 MiB blob payload
+  const BLOCK_PAYLOAD = blockPayload;
   const BLOCK_ENTRY = BLOCK_PAYLOAD + 6;
   let fullBlocks = Math.floor(bulk / BLOCK_ENTRY);
   let remainder = bulk - fullBlocks * BLOCK_ENTRY;
@@ -335,12 +557,15 @@ export function generateFixtures(fixtureDir: string): FixtureManifest {
     sendLimit: 300 * 1024,
   });
 
+  const e = generateEFixtures(path.join(fixtureDir, 'e'));
+
   const manifest: FixtureManifest = {
     format: 'drec-fixture-manifest-v1',
     generatedAt: new Date().toISOString(),
     fixtureDir,
     targetBigBytes: 80 * MiB,
     fixtures,
+    e,
   };
   fs.writeFileSync(
     path.join(fixtureDir, 'manifest.json'),

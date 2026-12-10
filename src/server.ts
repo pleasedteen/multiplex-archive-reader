@@ -21,17 +21,15 @@ import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 
 import {
-  FrameDecoder,
+  IncrementalFrameDecoder,
   FrameType,
   ProtocolError,
   PROTOCOL_VERSION,
   MAX_RECORD_BYTES,
   isValidId,
   parseBegin,
-  parseData,
   parseEnd,
   parseAbort,
-  type DecodedFrame,
 } from './protocol';
 import { EntryStreamValidator } from './validator';
 import { ArchiveStore, type RecordInfo } from './store';
@@ -56,7 +54,7 @@ interface StreamCtx {
 interface ConnCtx {
   id: number;
   socket: net.Socket;
-  decoder: FrameDecoder;
+  decoder: IncrementalFrameDecoder;
   streams: Map<number, StreamCtx>;
   closed: boolean;
 }
@@ -120,7 +118,7 @@ export class ArchiveServer {
     const conn: ConnCtx = {
       id: ++this.connSeq,
       socket,
-      decoder: new FrameDecoder(),
+      decoder: new IncrementalFrameDecoder(),
       streams: new Map(),
       closed: false,
     };
@@ -128,7 +126,15 @@ export class ArchiveServer {
 
     socket.on('data', (chunk: Buffer) => {
       try {
-        conn.decoder.feed(chunk, (frame) => this.onFrame(conn, frame));
+        // The incremental decoder streams DATA body slices to the record
+        // pipeline as soon as their bytes arrive, so a multi-MiB block that
+        // is stalled mid-frame still exposes received/entry progress.
+        conn.decoder.feed(chunk, {
+          onFrame: (type, payload) => this.onControlFrame(conn, type, payload),
+          onDataStart: (streamId) => this.onDataStart(conn, streamId),
+          onDataBody: (streamId, body) => this.onDataBody(conn, streamId, body),
+          onDataEnd: () => undefined,
+        });
       } catch (err) {
         this.log(`[tcp] conn=${conn.id} framing/protocol error: ${(err as Error).message}`);
         this.destroyConnection(conn);
@@ -168,29 +174,83 @@ export class ArchiveServer {
     );
   }
 
-  private onFrame(conn: ConnCtx, frame: DecodedFrame): void {
-    switch (frame.type) {
+  private onControlFrame(conn: ConnCtx, type: number, payload: Buffer): void {
+    switch (type) {
       case FrameType.Hello: {
-        const version = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 0;
+        const version = payload.length >= 2 ? payload.readUInt16BE(0) : 0;
         if (version !== PROTOCOL_VERSION) {
           throw new ProtocolError(`unsupported protocol version ${version} (want ${PROTOCOL_VERSION})`);
         }
         return;
       }
       case FrameType.Begin:
-        this.onBegin(conn, frame.payload);
-        return;
-      case FrameType.Data:
-        this.onData(conn, frame.payload);
+        this.onBegin(conn, payload);
         return;
       case FrameType.End:
-        this.onEnd(conn, frame.payload);
+        this.onEnd(conn, payload);
         return;
       case FrameType.Abort:
-        this.onAbort(conn, frame.payload);
+        this.onAbort(conn, payload);
         return;
       default:
-        throw new ProtocolError(`unknown frame type 0x${frame.type.toString(16)}`);
+        throw new ProtocolError(`unknown frame type 0x${type.toString(16)}`);
+    }
+  }
+
+  /**
+   * DATA frame streamId prefix parsed. Unknown stream ids are protocol-level
+   * errors and tear down the connection (the byte stream stays framed by the
+   * decoder state machine, but the protocol is violated).
+   */
+  private onDataStart(conn: ConnCtx, streamId: number): void {
+    const ctx = conn.streams.get(streamId);
+    if (!ctx) throw new ProtocolError(`DATA frame for unknown streamId ${streamId}`);
+  }
+
+  /**
+   * One slice of a DATA record body, delivered as the frame bytes arrive
+   * (possibly in the middle of a close-to-4 MiB transport block). The slice
+   * is written to the per-stream spool, hashed and incrementally validated
+   * immediately; progress and the last complete legal entry boundary become
+   * visible to HTTP queries without waiting for the frame tail or END.
+   */
+  private onDataBody(conn: ConnCtx, streamId: number, chunk: Buffer): void {
+    const ctx = conn.streams.get(streamId);
+    if (!ctx) throw new ProtocolError(`DATA frame for unknown streamId ${streamId}`);
+
+    // A stream that already failed is drained: its remaining body bytes (and
+    // the tail of the current big frame) are discarded from validation and
+    // spool, but still counted as received bytes so the record's progress
+    // stays truthful while a late block tail is drained. Sibling streams and
+    // later records on the shared connection keep working.
+    if (ctx.state !== 'active') {
+      if (chunk.length > 0) {
+        ctx.received += chunk.length;
+        this.store.touchProgress(ctx.rec, ctx.received);
+      }
+      return;
+    }
+    if (chunk.length === 0) return;
+
+    try {
+      fs.writeSync(ctx.fd, chunk, 0, chunk.length, ctx.filePos);
+    } catch (err) {
+      this.failStream(ctx, 'spool-write-error', (err as Error).message);
+      return;
+    }
+    ctx.filePos += chunk.length;
+    ctx.hasher.update(chunk);
+    ctx.received += chunk.length;
+
+    // Validate before publishing progress so a header-level verdict
+    // (unknown marker / entry beyond end) is visible on the record in the
+    // same query-visible update.
+    ctx.validator.feed(chunk);
+    const snap = ctx.validator.progressSnapshot();
+    this.store.touchProgress(ctx.rec, ctx.received, snap.lastValidEntryEnd, snap.lastValidEntryMarker);
+
+    if (ctx.validator.error) {
+      this.failStream(ctx, ctx.validator.error.code, ctx.validator.error.message);
     }
   }
 
@@ -246,34 +306,6 @@ export class ArchiveServer {
       `[record] BEGIN conn=${conn.id} stream=${msg.streamId} ${msg.deviceId}/${msg.recordId} ` +
         `declared=${msg.declaredLength} sha256=${msg.sha256.toString('hex').slice(0, 16)}…`,
     );
-  }
-
-  private onData(conn: ConnCtx, payload: Buffer): void {
-    const { streamId, chunk } = parseData(payload);
-    const ctx = conn.streams.get(streamId);
-    if (!ctx) throw new ProtocolError(`DATA frame for unknown streamId ${streamId}`);
-
-    // A stream that already failed is drained: its remaining frames are
-    // discarded so the shared connection stays in framing sync and sibling
-    // streams (other devices, later records) keep working.
-    if (ctx.state !== 'active') return;
-    if (chunk.length === 0) return;
-
-    try {
-      fs.writeSync(ctx.fd, chunk, 0, chunk.length, ctx.filePos);
-    } catch (err) {
-      this.failStream(ctx, 'spool-write-error', (err as Error).message);
-      return;
-    }
-    ctx.filePos += chunk.length;
-    ctx.hasher.update(chunk);
-    ctx.received += chunk.length;
-    this.store.touchProgress(ctx.rec, ctx.received);
-
-    ctx.validator.feed(chunk);
-    if (ctx.validator.error) {
-      this.failStream(ctx, ctx.validator.error.code, ctx.validator.error.message);
-    }
   }
 
   private onEnd(conn: ConnCtx, payload: Buffer): void {
@@ -460,6 +492,8 @@ export class ArchiveServer {
         deviceId: device,
         recordId: record,
         receivedBytes: rec.receivedBytes,
+        lastValidEntryEnd: rec.lastValidEntryEnd ?? null,
+        lastCompleteEntryEnd: rec.lastValidEntryEnd ?? null,
         declaredLength: rec.declaredLength,
       });
       return;
@@ -523,9 +557,18 @@ function toDto(r: RecordInfo): Record<string, unknown> {
     status: r.status,
     declaredLength: r.declaredLength,
     receivedBytes: r.receivedBytes,
+    // Last fully received, structurally legal entry end (body offset, exclusive).
+    // Present while a large block is still mid-frame; null before any entry
+    // completes. Retained on failed records as the last good boundary.
+    // `lastCompleteEntryEnd` is an alias for the same repair-console field.
+    lastValidEntryEnd: r.lastValidEntryEnd ?? null,
+    lastCompleteEntryEnd: r.lastValidEntryEnd ?? null,
     startedAt: new Date(r.startedAt).toISOString(),
     updatedAt: new Date(r.updatedAt).toISOString(),
   };
+  if (r.lastValidEntryMarker !== undefined && r.lastValidEntryMarker !== null) {
+    dto.lastValidEntryMarker = `0x${r.lastValidEntryMarker.toString(16).padStart(4, '0')}`;
+  }
   if (r.size !== undefined) dto.size = r.size;
   if (r.sha256) dto.sha256 = r.sha256;
   if (r.reason) dto.reason = r.reason;

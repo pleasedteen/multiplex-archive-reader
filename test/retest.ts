@@ -39,6 +39,7 @@ import {
   EntryMarker,
 } from '../src/protocol';
 import { EntryStreamValidator } from '../src/validator';
+import { runScenarioE } from './scenario-e';
 
 const MiB = 1024 * 1024;
 const REPO_ROOT = path.join(__dirname, '..', '..');
@@ -685,6 +686,23 @@ async function main(): Promise<number> {
     await runSection('A', '三台设备 × 80 MiB 同连接交错上传', () => runScenarioA(manifest));
     await runSection('B', '同连接失败隔离 / 截断 / 越界 / 未知标记 / 慢设备 / 断开', () => runScenarioB(manifest));
     await runSection('C', '独立连接断开场景', () => runScenarioC(manifest));
+    await runSection(
+      'E',
+      '64 连接 × 近 4 MiB 大块同时停在块内: 中段进度/最后合法条目对照 + RSS + 恢复下载',
+      async () => {
+        if (!manifest.e) throw new Error('E manifest missing from generated fixtures');
+        await runScenarioE({
+          tcpPort: tcpPortGlobal,
+          httpBase: BASE,
+          manifest: manifest.e,
+          dlDir: DL_DIR,
+          comparePath: path.join(RUN_DIR, 'e-compare.json'),
+          serverPid: child?.pid,
+          memoryLimitBytes: RSS_LIMIT_BYTES,
+          report: check,
+        });
+      },
+    );
 
     mem = sampler.stop();
     sampler = null;
@@ -698,10 +716,12 @@ async function main(): Promise<number> {
         : [];
       const drecs = allFiles.filter((f) => f.endsWith('.drec'));
       const metas = allFiles.filter((f) => f.endsWith('.meta.json'));
+      // A–C contribute 7 committed bodies; scenario E contributes 56 good
+      // ~4 MiB blocks plus 9 same-connection follow-up records = 65 more.
       check(
         'D1',
-        '归档目录恰有 7 份可用正文与 7 份元数据 (5 份失败正文未落盘)',
-        drecs.length === 7 && metas.length === 7,
+        '归档目录恰有 72 份可用正文与 72 份元数据 (A–C 7 + E 65; 13 份失败正文未落盘)',
+        drecs.length === 72 && metas.length === 72,
         `drec=${drecs.length} meta=${metas.length}`,
       );
 
@@ -713,7 +733,7 @@ async function main(): Promise<number> {
       const stats = await apiJson('/api/stats');
       check(
         'D3',
-        '服务进程峰值驻留内存 ≤ 192 MiB (单进程流式落盘设计)',
+        '服务进程峰值驻留内存 ≤ 192 MiB (单进程流式落盘设计; 含 E 的 64 连接 × 4MiB 停块)',
         (mem?.hwmBytes ?? Number.MAX_SAFE_INTEGER) <= RSS_LIMIT_BYTES,
         `VmHWM 峰值=${((mem?.hwmBytes ?? 0) / MiB).toFixed(1)} MiB; /proc VmRSS 采样峰值=${((mem?.rssPeakBytes ?? 0) / MiB).toFixed(1)} MiB; ` +
           `服务端 process.memoryUsage.rss=${((stats.memory?.rss ?? 0) / MiB).toFixed(1)} MiB; 上限=192 MiB`,
@@ -721,8 +741,8 @@ async function main(): Promise<number> {
 
       check(
         'D4',
-        '查询统计计数正确: 7 available / 5 failed / 0 receiving',
-        stats.counts?.available === 7 && stats.counts?.failed === 5 && stats.counts?.receiving === 0,
+        '查询统计计数正确: 72 available / 13 failed / 0 receiving (A–C 7/5 + E 65/8)',
+        stats.counts?.available === 72 && stats.counts?.failed === 13 && stats.counts?.receiving === 0,
         JSON.stringify(stats.counts),
       );
 

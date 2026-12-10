@@ -22,6 +22,16 @@ export interface RecordInfo {
   status: RecordStatus;
   declaredLength: number;
   receivedBytes: number;
+  /**
+   * Body offset (exclusive) of the last fully received, structurally legal
+   * entry. Updated incrementally while a large transport block is still in
+   * flight; null when no complete legal entry has been observed yet.
+   * Preserved on failed records (it marks the last good boundary before the
+   * rejected marker/extent).
+   */
+  lastValidEntryEnd: number | null;
+  /** Marker of the entry ending at `lastValidEntryEnd` (null if none). */
+  lastValidEntryMarker?: number | null;
   size?: number;
   sha256?: string;
   reason?: string;
@@ -69,6 +79,8 @@ export class ArchiveStore {
       status: 'receiving',
       declaredLength,
       receivedBytes: 0,
+      lastValidEntryEnd: null,
+      lastValidEntryMarker: null,
       startedAt: now,
       updatedAt: now,
     };
@@ -86,8 +98,15 @@ export class ArchiveStore {
     return filtered.sort((a, b) => a.startedAt - b.startedAt || a.recordId.localeCompare(b.recordId));
   }
 
-  touchProgress(rec: RecordInfo, receivedBytes: number): void {
+  touchProgress(
+    rec: RecordInfo,
+    receivedBytes: number,
+    lastValidEntryEnd?: number,
+    lastValidEntryMarker?: number,
+  ): void {
     rec.receivedBytes = receivedBytes;
+    if (lastValidEntryEnd !== undefined) rec.lastValidEntryEnd = lastValidEntryEnd;
+    if (lastValidEntryMarker !== undefined) rec.lastValidEntryMarker = lastValidEntryMarker;
     rec.updatedAt = Date.now();
   }
 
@@ -96,6 +115,8 @@ export class ArchiveStore {
     rec.size = rec.receivedBytes;
     rec.sha256 = sha256Hex;
     rec.archivePath = archivePath;
+    // A fully accepted body ends exactly at the last entry boundary.
+    rec.lastValidEntryEnd = rec.receivedBytes;
     rec.committedAt = Date.now();
     rec.updatedAt = rec.committedAt;
     delete rec.reason;

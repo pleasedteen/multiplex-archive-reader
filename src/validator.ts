@@ -26,6 +26,16 @@ export class EntryStreamValidator {
   /** Number of body bytes accounted for so far (headers + payloads). */
   pos = 0;
   entryCount = 0;
+  /**
+   * End offset (exclusive) of the last complete, legal entry. 0 until the
+   * first entry has fully arrived. This is the "last complete valid entry
+   * position" exposed to the repair query API while a multi-MiB transport
+   * block is still only partially on the wire. It survives a later rejected
+   * header so failed records still report their last good boundary.
+   */
+  lastValidEntryEnd = 0;
+  /** Marker of the entry that produced `lastValidEntryEnd` (0 if none). */
+  lastValidEntryMarker = 0;
   error: ValidationError | null = null;
 
   private readonly header = Buffer.alloc(6);
@@ -82,6 +92,8 @@ export class EntryStreamValidator {
           this.phase = 'payload';
           this.payloadRemaining = this.payloadLength;
           if (this.payloadRemaining === 0) {
+            // Zero-payload entry is complete the instant its header is parsed.
+            this.markLastValidEntry();
             this.phase = 'header';
           }
         }
@@ -91,10 +103,26 @@ export class EntryStreamValidator {
         off += take;
         this.pos += take;
         if (this.payloadRemaining === 0) {
+          this.markLastValidEntry();
           this.phase = 'header';
         }
       }
     }
+  }
+
+  /** Progress snapshot for the HTTP record DTO while a block is in flight. */
+  progressSnapshot(): {
+    receivedBytes: number;
+    lastValidEntryEnd: number;
+    lastValidEntryMarker: number;
+    entryCount: number;
+  } {
+    return {
+      receivedBytes: this.pos,
+      lastValidEntryEnd: this.lastValidEntryEnd,
+      lastValidEntryMarker: this.lastValidEntryMarker,
+      entryCount: this.entryCount,
+    };
   }
 
   /**
@@ -116,6 +144,11 @@ export class EntryStreamValidator {
       };
     }
     return null;
+  }
+
+  private markLastValidEntry(): void {
+    this.lastValidEntryEnd = this.pos;
+    this.lastValidEntryMarker = this.marker;
   }
 
   private fail(code: string, message: string): void {

@@ -1,5 +1,6 @@
 node_modules/
 dist/
 .run/
+.run-e/
 data/
 *.log

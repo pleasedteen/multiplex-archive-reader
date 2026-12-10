@@ -14,10 +14,21 @@ npm run retest     # 编译 + 生成夹具 + 启动服务 + 逐项断言，80 �
 ./retest.sh
 ```
 
+只想跑本次新增的 **E 场景对照**（64 连接 × 近 4 MiB 块同时停在块内）：
+
+```bash
+npm run e          # 或 ./echeck.sh；编译 + E 夹具 + 单服务 + 18 项断言，约 5 秒
+```
+
+E 命令输出每行 `PASS/FAIL`、逐记录对照 `.run-e/e-compare.json`、机器可读
+`.run-e/e-result.json`、服务日志 `.run-e/server.log`，结束打印
+`18 PASS / 0 FAIL`、服务进程 VmHWM 与总耗时（预算 80 s）。
+
 复测输出形如 `PASS  A6-ctrl-1      下载 ctrl-1/diag-main ... — bytes=83886080 sha256=...`，
 结束时打印 `N PASS / M FAIL`、服务进程峰值 RSS（VmHWM）与总耗时。
-产物在 `.run/`：`fixtures/`（夹具 + `manifest.json`）、`server-data/`（归档）、
-`downloads/`（下载比对文件）、`server.log`、`result.json`（机器可读逐项结果）。
+产物在 `.run/`：`fixtures/`（夹具 + `manifest.json`，含 `e/` 64 个 E 块）、
+`server-data/`（归档）、`downloads/`（下载比对文件）、`server.log`、
+`result.json`（机器可读逐项结果）、`e-compare.json`（E 场景 64 行期望/实际对照）。
 
 单独生成夹具：`npm run fixtures`（输出到 `.run/fixtures`，可传目录参数）。
 手工启动服务：`npm start`（默认 `127.0.0.1:19100` 上传、`127.0.0.1:19101` HTTP、
@@ -64,7 +75,10 @@ Frame := u32BE frameLen | u8 type | payload[frameLen-1]
 ```
 
 `frameLen` 含 type 字节；上限 4 MiB。接收端维护累积缓冲区，半帧/半条目
-跨 `read` 边界均无影响。一条连接内每个 BEGIN 分配一个连接本地 `streamId`
+跨 `read` 边界均无影响。服务端数据通道使用 `IncrementalFrameDecoder`：
+控制帧整帧解析，DATA 帧在解析出 u32 streamId 后把**已到达的正文切片**
+即时交给落盘/校验管线（不等待该帧 4 MiB 块尾），故大块停在帧内时进度
+仍可查询。一条连接内每个 BEGIN 分配一个连接本地 `streamId`
 （u32），DATA/END 都携带它，从而把交错片段准确归属到 `(deviceId, recordId)`。
 
 | type | 名称 | payload |
@@ -100,15 +114,34 @@ ID 字符集 `^[A-Za-z0-9._:-]{1,128}$`。协议级违例（非法帧长、未�
   "status": "available",
   "declaredLength": 83886080,
   "receivedBytes": 83886080,
+  "lastValidEntryEnd": 83886080,
+  "lastCompleteEntryEnd": 83886080,
   "size": 83886080,
   "sha256": "<hex>",
   "startedAt": "...", "updatedAt": "...", "committedAt": "..."
 }
 ```
 
+**大块中段可见性**：上传通道的 DATA 帧最大接近 4 MiB。旧的整帧解码要等
+整个帧（含块尾）到齐才派发 `onData`，块尾迟到时维修端只能看到 0 进度。
+服务端现在使用 `IncrementalFrameDecoder`：帧头/类型/streamId 解析后，DATA
+帧的**正文切片随 TCP 到达即时**写入 spool、更新 SHA-256 并喂入增量条目
+校验器，绝不累积整帧。因此在一个近 4 MiB 块只到了一半、块尾与 END 都
+迟到时，`GET /api/record` 仍可按记录查到：
+
+- `receivedBytes`：该记录已到达并计入的正文字节数（失败流被排空的尾部
+  字节同样计入，进度不回退）；
+- `lastValidEntryEnd`（别名 `lastCompleteEntryEnd`）：**最后一个已完整
+  到达且判定合法的条目的结束偏移（排他）**，随每个条目收尾即时推进；
+  停点落在下一个条目内部时它严格小于 `receivedBytes`；
+- 未知标记 / 条目越界在 6 字节条目头解析完成的当刻即判定，记录立刻转为
+  `failed` 并带 `reason`，同时保留故障前最后一个合法条目的
+  `lastValidEntryEnd`（E5/E6 断言）。
+
 失败时额外含 `"reason": "unknown-marker | entry-beyond-end | length-mismatch |
 incomplete-entry | checksum-mismatch | connection-closed-incomplete | ..."`
-与人类可读 `detail`。
+与人类可读 `detail`。`receiving` 的下载 409 响应体同样带
+`receivedBytes` 与 `lastValidEntryEnd`。
 
 ## 复测覆盖与内存保证
 
@@ -125,22 +158,48 @@ incomplete-entry | checksum-mismatch | connection-closed-incomplete | ..."`
   `connection-closed-incomplete`，已可用记录仍可下载。
 - **C**：独立连接上先完成 `dev-disc/rec-before` 并下载校验，再上传
   `dev-disc/rec-half` 半份后断连，断言半份失败、先前记录仍可下载。
+- **E**（本次新增，`./echeck.sh` / `npm run e` 独立成令，也内嵌在
+  `npm run retest` 的 E 段）：**64 条 TCP 连接各传一个恰好 4 MiB−1 KiB
+  正文（编码帧 ≈ 3.999 MiB，贴近 4 MiB 帧上限）的单个 DATA 块，全部只发
+  统一前缀（正文偏移 2 109 497）后同时停在块内**。其中 56 个好块、
+  4 个 `unknown-marker` 块（坏标记在已发前缀内、位于一个 128 KiB 好条目
+  之后）、4 个 `entry-beyond-end` 块（已知标记头声明 32 MiB 载荷）。
+  停块期间经 HTTP 轮询全部 64 条记录：服务端 `receivedBytes` 与
+  `lastValidEntryEnd` 和 `test/e-walk.ts` 的**独立前缀遍历器**逐行精确
+  一致（56 个好块的停点均在条目内部，`lastValidEntryEnd < receivedBytes`；
+  8 个坏块在块尾/END 到达前即 `failed` 且保留前一合法条目边界）；
+  `E-CTRL` 还用同一前缀对照旧 `FrameDecoder`（0 帧发出、整段 2.1 MiB
+  滞留缓冲、维修端无进度）与新 `IncrementalFrameDecoder`（即时产出同一
+  边界）。停块高峰直接读 `/proc/<pid>/status` VmHWM 断言 ≤ 192 MiB
+  （实测约 90–96 MiB）。随后 64 连接补齐块尾 + END：56 个好块全部
+  `available` 并以 8 并发流式下载、sha256+长度逐字节比对（共 223.9 MiB）；
+  8 个坏块始终 404；首个好连接与 8 个坏设备在**同一连接**上的 9 份后续
+  有效小记录全部验收并逐字节下载。E 命令全程约 4–6 s（含 tsc），远低于
+  80 s 预算；完整 `./retest.sh`（A–E 共 61 项断言）约 13 s。
 - **U**：进程内用 1 字节边界喂入帧解码器与条目校验器，确认半传输块/半条目
   下归属与校验正确。
 - **内存**：服务端不缓存整份记录——正文以固定小切片 `writeSync` 写入
-  per-stream spool（显式文件偏移），校验器只保留 6 字节条目头，HTTP 下载
-  用文件流管道。复测通过 `/proc/<pid>/status` 的 `VmHWM` 断言单个服务进程
-  峰值驻留 ≤ 192 MiB（实测见 `.run/result.json` 与控制台 D3 行）。
+  per-stream spool（显式文件偏移），校验器只保留 6 字节条目头，增量帧
+  解码器只保留 4/6 字节级状态与控制帧小载荷，**不为半到达的大 DATA 帧
+  累积缓冲区**（64 × 4 MiB 停块时每连接驻留 O(1)）；HTTP 下载用文件流
+  管道。复测通过 `/proc/<pid>/status` 的 `VmHWM` 断言单个服务进程
+  峰值驻留 ≤ 192 MiB（A–E 全流程实测见 `.run/result.json` 与控制台
+  D3/E-MEM 行，约 94–96 MiB）。
 
 目录结构：
 
 ```
-src/protocol.ts   线协议编解码 + DREC 条目标记
-src/validator.ts  增量条目校验器（O(1) 每流内存）
-src/store.ts      注册表 + spool/archive 布局
-src/server.ts     TCP 上传服务 + HTTP API（单进程双监听）
-test/fixtures.ts  确定性夹具生成器（含 manifest）
+src/protocol.ts    线协议编解码 + DREC 条目标记 + FrameDecoder(整帧)
+                   + IncrementalFrameDecoder(大帧正文增量流式派发)
+src/validator.ts  增量条目校验器（O(1) 每流内存，产出 lastValidEntryEnd）
+src/store.ts      注册表 + spool/archive 布局（DTO 进度字段）
+src/server.ts     TCP 上传服务 + HTTP API（单进程双监听，增量落盘/校验）
+test/fixtures.ts  确定性夹具生成器（含 manifest 与 64 个 E 块 e-manifest）
 test/uploader.ts  混沌分片 + 多路交错上传客户端
-test/retest.ts    复测编排与逐项断言
-retest.sh         一条复测命令
+test/e-walk.ts    E 场景独立前缀条目遍历器（对照 oracle）
+test/scenario-e.ts E 场景编排（64 连接停块对照 / 恢复下载 / 机制对照）
+test/echeck.ts    E 场景独立一条命令 runner（npm run e / ./echeck.sh）
+test/retest.ts    复测编排与逐项断言（U/A/B/C/E/D 全量）
+retest.sh         全量一条复测命令（A–E，80 秒内）
+echeck.sh         E 对照一条命令（约 5 秒）
 ```

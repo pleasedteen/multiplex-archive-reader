@@ -10,6 +10,8 @@
     "start": "node dist/src/server.js",
     "fixtures": "npm run build && node dist/test/fixtures.js",
     "retest": "npm run build && node dist/test/retest.js",
+    "e": "npm run build && node dist/test/echeck.js",
+    "echeck": "./echeck.sh",
     "test": "npm run retest"
   },
   "devDependencies": {
